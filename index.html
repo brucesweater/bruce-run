@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Bruce Run · Endless rooftop parkour for iPhone</title>
+<meta name="description" content="Bruce Run is a free endless rooftop runner for iPhone and iPad: more than 20 cities and worlds, one life, no ads and no in-app purchases. Made by Bruce Gao, a high school senior in Iowa.">
+<link rel="canonical" href="https://brucesweater.github.io/bruce-run/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Bruce Run · Endless rooftop parkour">
+<meta property="og:description" content="Run the rooftops of more than 20 cities and worlds. Free on the App Store, no ads, no in-app purchases.">
+<meta property="og:url" content="https://brucesweater.github.io/bruce-run/">
+<meta property="og:image" content="https://brucesweater.github.io/bruce-run/assets/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://brucesweater.github.io/bruce-run/assets/og.jpg">
+<meta name="apple-itunes-app" content="app-id=6827835863">
+<meta name="theme-color" content="#0b1338">
+<link rel="icon" href="assets/icon-180.png">
+<link rel="apple-touch-icon" href="assets/icon-180.png">
+<style>
+  :root {
+    --bg: #0b1338; --bg2: #141a52; --ink: #f4f6ff; --dim: #b9c1e8; --gold: #ffc83d; --orange: #ff8a1f;
+    --card: rgba(255,255,255,.06); --line: rgba(255,255,255,.12);
+    --round: ui-rounded, "SF Pro Rounded", system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body { margin: 0; background: linear-gradient(180deg, var(--bg) 0%, var(--bg2) 60%, #0d0f33 100%); color: var(--ink);
+         font: 17px/1.55 var(--round); }
+  a { color: var(--gold); }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 0 16px; }
+  header.hero { position: relative; }
+  header.hero img.banner { display: block; width: 100%; height: auto; aspect-ratio: 1920 / 823; object-fit: cover; }
+  .hero-cta { text-align: center; padding: 22px 16px 8px; }
+  .hero-cta h1 { margin: 0 0 4px; font-size: clamp(30px, 6vw, 48px); font-weight: 900; letter-spacing: .5px; }
+  .hero-cta p.sub { margin: 0 0 18px; color: var(--dim); font-size: clamp(17px, 2.6vw, 21px); }
+  .badge img { height: 56px; width: auto; }
+  .pills { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin: 16px 0 0; padding: 0; list-style: none; }
+  .pills li { border: 1px solid var(--line); background: var(--card); border-radius: 999px; padding: 6px 12px; font-size: 14px; font-weight: 700; }
+  section { padding: 36px 0 8px; }
+  h2 { font-size: clamp(24px, 4vw, 32px); margin: 0 0 14px; font-weight: 900; }
+  h2 span { color: var(--gold); }
+  .split { display: grid; grid-template-columns: minmax(0, 340px) minmax(0, 1fr); gap: 32px; align-items: center; }
+  .phone { position: relative; border-radius: 44px; padding: 10px; background: #05071c; box-shadow: 0 30px 60px rgba(0,0,0,.45), inset 0 0 0 2px rgba(255,255,255,.12); max-width: 340px; margin: 0 auto; }
+  .phone video { display: block; width: 100%; aspect-ratio: 9 / 16; border-radius: 34px; background: #000; object-fit: cover; }
+  .lead { font-size: 19px; color: var(--ink); margin: 0 0 12px; }
+  .muted { color: var(--dim); }
+  .shots { display: flex; gap: 14px; overflow-x: auto; scroll-snap-type: x mandatory; padding: 4px 2px 14px; }
+  .shots img { flex: 0 0 auto; width: min(46vw, 230px); height: auto; aspect-ratio: 660 / 1434; border-radius: 22px; scroll-snap-align: start; border: 1px solid var(--line); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 20px; padding: 18px; }
+  .card h3 { margin: 0 0 6px; font-size: 18px; font-weight: 900; }
+  .card p { margin: 0; color: var(--dim); font-size: 15.5px; }
+  .week { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+  .week .card.now { border-color: var(--gold); box-shadow: 0 0 0 1px var(--gold) inset; }
+  .week .tag { font-size: 12px; font-weight: 900; letter-spacing: 1.5px; color: var(--gold); }
+  .week .name { font-size: 20px; font-weight: 900; margin: 2px 0; }
+  .places { columns: 3 180px; column-gap: 24px; margin: 0; padding: 0; list-style: none; color: var(--dim); }
+  .places li { break-inside: avoid; padding: 2px 0; }
+  .places b { color: var(--ink); }
+  .maker { display: grid; grid-template-columns: 96px 1fr; gap: 18px; align-items: start; }
+  .maker img { width: 96px; height: 96px; border-radius: 22px; }
+  dl.facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 18px; margin: 0; }
+  dl.facts dt { color: var(--dim); }
+  dl.facts dd { margin: 0; font-weight: 700; min-width: 0; overflow-wrap: anywhere; }
+  .btn { display: inline-block; background: linear-gradient(180deg, var(--gold), var(--orange)); color: #1a1033; font-weight: 900; text-decoration: none; border-radius: 14px; padding: 12px 18px; margin: 6px 8px 0 0; }
+  .btn.ghost { background: transparent; color: var(--ink); border: 1px solid var(--line); }
+  footer { padding: 40px 0 48px; color: var(--dim); font-size: 14px; }
+  footer a { color: var(--dim); }
+  @media (max-width: 760px) {
+    .split { grid-template-columns: 1fr; }
+    .maker { grid-template-columns: 72px 1fr; }
+    .maker img { width: 72px; height: 72px; border-radius: 17px; }
+    dl.facts { grid-template-columns: minmax(0, 1fr); gap: 0; }
+    dl.facts dt { margin-top: 8px; font-size: 14px; }
+  }
+</style>
+</head>
+<body>
+<header class="hero">
+  <img class="banner" src="assets/header.jpg" alt="Bruce Run: Bruce in a cape running over the rooftops of a town painted like Van Gogh's Starry Night" width="1920" height="823">
+  <div class="hero-cta wrap">
+    <h1>Bruce Run</h1>
+    <p class="sub">Endless rooftop parkour for iPhone and iPad. One life. How far can you go?</p>
+    <a class="badge" href="https://apps.apple.com/app/bruce-run/id6827835863" aria-label="Download Bruce Run on the App Store"><img src="assets/app-store-badge.svg" alt="Download on the App Store" width="168" height="56"></a>
+    <ul class="pills"><li>Free</li><li>No ads</li><li>No in-app purchases</li><li>20+ cities &amp; worlds</li><li>EN · 中文 · 日本語 · 한국어 · ES</li></ul>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="split" aria-label="Trailer">
+    <div class="phone"><video src="assets/trailer.mp4" poster="assets/poster.jpg" controls playsinline muted loop preload="metadata"></video></div>
+    <div>
+      <h2>Run the <span>rooftops</span></h2>
+      <p class="lead">Sprint across the roofs, jump the gaps, slide under pipes and dodge everything the city throws at you. You have one life.</p>
+      <p class="muted">Swipe left or right to change lanes, swipe up or tap to jump, swipe down to slide. Easy to learn, hard to master. Every place has its own obstacles, weather and music.</p>
+      <a class="btn" href="https://apps.apple.com/app/bruce-run/id6827835863">Get it free on the App Store</a>
+    </div>
+  </section>
+
+  <section aria-label="Screenshots">
+    <div class="shots">
+      <img src="assets/shot3.jpg" alt="Meet the runner: yes, that's really me in the game" loading="lazy" width="660" height="1434">
+      <img src="assets/shot1.jpg" alt="Run the rooftops: one life, how far can you go?" loading="lazy" width="660" height="1434">
+      <img src="assets/shot2.jpg" alt="Flip. Dodge. Rush. Every world plays differently." loading="lazy" width="660" height="1434">
+      <img src="assets/shot4.jpg" alt="Something new every day: daily challenges and a new city every week" loading="lazy" width="660" height="1434">
+      <img src="assets/shot5.jpg" alt="Spell my name: grab B-R-U-C-E for Handsome Mode" loading="lazy" width="660" height="1434">
+    </div>
+  </section>
+
+  <section aria-label="City of the week">
+    <h2>City of the <span>week</span></h2>
+    <p class="muted">Every Monday (00:00 UTC) one place becomes the city of the week: double coins there, free to play for everyone, and a leaderboard of its own.</p>
+    <div class="week" id="week">
+      <div class="card now"><div class="tag">THIS WEEK</div><div class="name">Moon Base</div><div class="muted">Nov 2 – 8</div></div>
+      <div class="card"><div class="tag">NEXT WEEK</div><div class="name">Tokyo × Great Wave</div><div class="muted">Nov 9 – 15</div></div>
+      <div class="card"><div class="tag">AFTER THAT</div><div class="name">Starry Night</div><div class="muted">Nov 16 – 22</div></div>
+    </div>
+  </section>
+
+  <section aria-label="Features">
+    <h2>What's <span>inside</span></h2>
+    <div class="grid">
+      <div class="card"><h3>Real cities, wild worlds</h3><p>More than 20 places, each built from the ground up: New York, Tokyo, Des Moines, Beijing, Paris, London, Cairo, plus low gravity on Moon Base, gravity gates in the Upside-Down City and a game that keeps crashing in the Broken Game.</p></div>
+      <div class="card"><h3>Double cities and doors</h3><p>Switch a real city to its art-world twin mid-run, or run through a door on the roofs and land somewhere else.</p></div>
+      <div class="card"><h3>Spell it out</h3><p>Collect B-R-U-C-E for Handsome Mode, then HANDSOME and LEGENDARY for even bigger shows: faster, more points, obstacles knocked flying.</p></div>
+      <div class="card"><h3>Power-ups</h3><p>Magnet, jetpack, super sneakers, double score, hoverboard, Mega Bruce, Golden Touch and more, and upgrades to make them stronger.</p></div>
+      <div class="card"><h3>Dress up and collect</h3><p>Normal, legendary and mythical outfits, Bruce's own photos from Photo Boxes, app icons, achievements, and one final Last Run.</p></div>
+      <div class="card"><h3>Come back every day</h3><p>Daily challenges, a welcome week of gifts, five mini games, and a world leaderboard with a nickname, or keep it all offline.</p></div>
+    </div>
+  </section>
+
+  <section aria-label="Places">
+    <h2>The <span>places</span></h2>
+    <ul class="places">
+      <li><b>New York</b> × Silhouette City</li><li><b>Tokyo</b> × Great Wave</li><li><b>Des Moines</b> × Thermal City</li><li><b>Beijing</b> × Ink Mountains</li>
+      <li><b>Paris</b> × The Song Is the World</li><li><b>London</b> × Through Time</li><li><b>Cairo</b> × Glass World</li><li><b>Starry Night</b></li>
+      <li><b>Code City</b></li><li><b>Line City</b></li><li><b>Moon Base</b></li><li><b>Upside-Down City</b></li>
+      <li><b>Broken Game</b></li><li><b>Tube World</b></li><li><b>Blueprint City</b></li><li><b>Comic Pop City</b></li><li><b>The Last Run</b></li>
+    </ul>
+  </section>
+
+  <section aria-label="For everyone">
+    <h2>For <span>everyone</span></h2>
+    <div class="grid">
+      <div class="card"><h3>No ads. No in-app purchases.</h3><p>Coins are earned only by playing. Nothing to buy, ever.</p></div>
+      <div class="card"><h3>Five languages</h3><p>English, 简体中文, 日本語, 한국어 and Español.</p></div>
+      <div class="card"><h3>Comfort options</h3><p>Reduce Flashing for players sensitive to flashing light, and a Battery Saver.</p></div>
+    </div>
+  </section>
+
+  <section aria-label="About the maker">
+    <h2>Who made <span>this</span></h2>
+    <div class="maker">
+      <img src="assets/icon-180.png" alt="Bruce Run app icon" width="96" height="96">
+      <div>
+        <p class="lead">I'm Bruce Gao, a high school senior in West Des Moines, Iowa. I designed Bruce Run and built it with AI-assisted coding (Claude Code).</p>
+        <p class="muted">Yes, the runner is me: the 3D face and hair were modeled from my own selfie, and the photos on the billboards are mine. The places are built in code, the music was made for the game, and the 3D props and textures come from Poly Haven and ambientCG (CC0), with a few credited Sketchfab landmarks.</p>
+        <p class="muted">My other apps: <a href="https://apps.apple.com/app/id6809584775">Bruce Speech</a> and <a href="https://apps.apple.com/app/id6796332115">Pocket Court</a>. More about me: <a href="https://brucesweater.github.io/">brucesweater.github.io</a></p>
+      </div>
+    </div>
+  </section>
+
+  <section id="press" aria-label="Press kit">
+    <h2>Press <span>kit</span></h2>
+    <div class="grid">
+      <div class="card">
+        <dl class="facts">
+          <dt>Developer</dt><dd>Bruce Gao, West Des Moines, Iowa</dd>
+          <dt>Released</dt><dd>November 6, 2026</dd>
+          <dt>Platforms</dt><dd>iPhone and iPad, iOS 17 or later</dd>
+          <dt>Price</dt><dd>Free · no ads · no in-app purchases</dd>
+          <dt>Languages</dt><dd>English, Chinese (Simplified), Japanese, Korean, Spanish</dd>
+          <dt>Age rating</dt><dd>12+</dd>
+          <dt>App Store</dt><dd><a href="https://apps.apple.com/app/bruce-run/id6827835863">apps.apple.com/app/id6827835863</a></dd>
+        </dl>
+      </div>
+      <div class="card">
+        <h3>Downloads</h3>
+        <p>App icon, App Store screenshots, header art and the gameplay trailer.</p>
+        <a class="btn" href="presskit/bruce-run-press-kit.zip">Press kit (.zip)</a>
+        <a class="btn ghost" href="assets/trailer.mp4" download>Trailer (.mp4)</a>
+        <h3 style="margin-top:16px">Contact</h3>
+        <p><a href="mailto:gaojiaxuan2@gmail.com">gaojiaxuan2@gmail.com</a></p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="wrap">
+  <p><a href="https://onyx-payment-888.notion.site/Bruce-Run-Support-407b68ad1a0f819c99b2ea65e365cd4b">Support</a> · <a href="https://onyx-payment-888.notion.site/Bruce-Run-Privacy-Policy-407b68ad1a0f81338aefdccf8c0f4f49">Privacy policy</a> · © 2026 Bruce Gao</p>
+  <p>This page sets no cookies and loads nothing from other sites. Apple, the Apple logo, iPhone, iPad and App Store are trademarks of Apple Inc., registered in the U.S. and other countries.</p>
+</footer>
+
+<script>
+// The city of the week, on the same schedule as the game (Weekly.swift): weeks start Monday 00:00 UTC from 26 Oct 2026.
+(function () {
+  var names = ["Paris × The Song Is the World", "Moon Base", "Tokyo × Great Wave", "Starry Night", "London × Through Time",
+               "Upside-Down City", "Beijing × Ink Mountains", "Tube World", "New York × Silhouette City", "Line City",
+               "Cairo × Glass World", "Blueprint City", "Des Moines × Thermal City", "Comic Pop City", "Broken Game", "Code City"];
+  var epoch = Date.UTC(2026, 9, 26), weekMs = 7 * 86400000;
+  var w = Math.floor((Date.now() - epoch) / weekMs);
+  var fmt = function (t) { return new Date(t).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" }); };
+  var tags = ["THIS WEEK", "NEXT WEEK", "AFTER THAT"], html = "";
+  for (var k = 0; k < 3; k++) {
+    var n = w + k, i = ((n % names.length) + names.length) % names.length, start = epoch + n * weekMs;
+    html += '<div class="card' + (k === 0 ? ' now' : '') + '"><div class="tag">' + tags[k] + '</div><div class="name">' + names[i] +
+            '</div><div class="muted">' + fmt(start) + ' – ' + fmt(start + 6 * 86400000) + '</div></div>';
+  }
+  if (w >= 0) document.getElementById("week").innerHTML = html;
+})();
+</script>
+</body>
+</html>
