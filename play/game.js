@@ -36358,7 +36358,7 @@ class HUDView extends View {
             .transition(AnyTransition.asymmetric({insertion: AnyTransition.scale({scale: 0.4}).combined({with: AnyTransition.opacity}), removal: AnyTransition.move({edge: 'top'}).combined({with: AnyTransition.opacity})}))
           ),
         ])
-        .frame({height: 110, alignment: 'bottom'}).padding('bottom', 150).allowsHitTesting(false),
+        .frame({height: 110, alignment: 'bottom'}).padding('bottom', SwiftUIKit.laptop ? 14 : 28).allowsHitTesting(false),      // (web, Bruce 2026-12-06: lower, clear of him; the Swift has 150, which put the lines on his legs, most of all on a laptop)
       ]),
     ])
     .animation(Animation.spring({response: 0.28, dampingFraction: 0.7}), {value: state.popups})
