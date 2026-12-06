@@ -5343,6 +5343,28 @@ function $scnRunHooks(list, view, t, dt) {
   for (let i = 0; i < list.length; i++) { const f = list[i]; try { f(view, t, dt); } catch (e) { $scnLogOnce(e); } if (list[i] !== f) i--; }
 }
 
+// MARK: draw order as SceneKit's: renderingOrder first, across opaque and transparent. three.js draws every opaque object
+// before every transparent one whatever its renderOrder, so a transparent sky layer (order -99, no depth test) was painted over
+// the whole city. Before the sort: transparent items with order < 0 join the opaque list (drawn first, by order), opaque items
+// with order > 0 join the transparent list (drawn last, by order). Blending still follows each material.
+function $scnOrderLists(r) {
+  const get = r.renderLists.get.bind(r.renderLists), done = new WeakSet();
+  r.renderLists.get = (scene, depth) => {
+    const list = get(scene, depth);
+    if (!done.has(list)) {
+      done.add(list);
+      const sort = list.sort;
+      list.sort = (a, b) => {
+        const O = list.opaque, T = list.transparent;
+        for (let i = T.length - 1; i >= 0; i--) if (T[i].renderOrder < 0) { O.push(T[i]); T.splice(i, 1); }
+        for (let i = O.length - 1; i >= 0; i--) if (O[i].renderOrder > 0) { T.push(O[i]); O.splice(i, 1); }
+        sort(a, b);
+      };
+    }
+    return list;
+  };
+}
+
 // MARK: fog as SceneKit draws it: factor = clamp((depth - start) / (end - start))^exponent
 
 const $SCNFog = { patched: false, exponent: 1 };
@@ -5590,6 +5612,7 @@ class SCNView extends UIView {
     const r = new THREE.WebGLRenderer({ canvas: this.$canvas, antialias: this.antialiasingMode !== 'none', powerPreference: 'high-performance', alpha: false, stencil: false, preserveDrawingBuffer: false });
     r.outputColorSpace = THREE.SRGBColorSpace; r.toneMapping = THREE.NoToneMapping;
     r.shadowMap.enabled = true; r.shadowMap.type = THREE.PCFShadowMap;
+    $scnOrderLists(r);
     this.$renderer = r; this.$sizeDirty = true; this.$layout();
     return r;
   }
@@ -5820,11 +5843,16 @@ const $SCNTex = {
   acquire(h) {
     let e = $SCNTex.entries.get(h);
     if (!e) {
-      const src = new THREE.Source(h.$ready && h.$el ? h.$el : $SCNTex.placeholder());
-      e = { h, src, texs: new Set(), refs: 0, alpha: null, unsub: null, ready: !!(h.$ready && h.$el) };
+      // One THREE.Source per picture and texture settings (shared by the slots with the same settings). When the picture changes
+      // (the 1x1 white placeholder → the loaded picture) every Source is replaced and its textures disposed: WebGL2 textures are
+      // allocated once at their first size (texStorage2D), so a bigger picture uploaded into the placeholder's texture stayed white.
+      e = { h, srcs: new Map(), texs: new Set(), refs: 0, alpha: null, unsub: null, ready: !!(h.$ready && h.$el) };
+      const data = () => e.ready && h.$el ? h.$el : $SCNTex.placeholder();
+      e.src = key => { let s = e.srcs.get(key); if (!s) e.srcs.set(key, s = new THREE.Source(data())); return s; };
       e.unsub = h.$onChange(() => {
-        const el = h.$el; e.ready = !!(h.$ready && el); e.src.data = e.ready ? el : $SCNTex.placeholder(); e.src.needsUpdate = true; e.alpha = null;
-        for (const t of e.texs) t.version++;
+        e.ready = !!(h.$ready && h.$el); e.alpha = null;
+        for (const k of [...e.srcs.keys()]) e.srcs.set(k, new THREE.Source(data()));
+        for (const t of e.texs) { t.dispose(); t.source = e.src(t.$scnKey); t.version++; }
         for (const t of e.texs) if (t.$scnOwner) t.$scnOwner.$touch();
       });
       $SCNTex.entries.set(h, e);
@@ -5893,7 +5921,7 @@ class SCNMaterialProperty {
     let t = this.$t;
     if (!t || this.$tkey !== key) {
       if (t) { this.$e.texs.delete(t); t.dispose(); }
-      t = new THREE.Texture(); t.source = this.$e.src; t.$scnOwner = this.$m;
+      t = new THREE.Texture(); t.source = this.$e.src(key); t.$scnKey = key; t.$scnOwner = this.$m;
       t.flipY = flipY; t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
       t.wrapS = $SCN_WRAP[o.wrapS] ?? THREE.ClampToEdgeWrapping; t.wrapT = $SCN_WRAP[o.wrapT] ?? THREE.ClampToEdgeWrapping;
       t.magFilter = o.magnificationFilter === 'nearest' ? THREE.NearestFilter : THREE.LinearFilter;
@@ -6888,7 +6916,8 @@ const SCNPost = {
       if (!SCNPost.bloom) { SCNPost.bloom = new UnrealBloomPass(new THREE.Vector2(w * scale, h * scale), bloomI, 0.4, 1); SCNPost.bloom.$w = w * scale; SCNPost.bloom.$h = h * scale; }
       const b = SCNPost.bloom;
       if (b.$w !== w * scale || b.$h !== h * scale) { b.setSize(w * scale, h * scale); b.$w = w * scale; b.$h = h * scale; }
-      b.strength = bloomI; b.threshold = +(cam.bloomThreshold ?? 1); b.radius = Math.max(0, Math.min(1, (+(cam.bloomBlurRadius ?? 4)) / 30));
+      b.strength = bloomI / 3;   // UnrealBloomPass adds five blur levels weighing about 3 in all; SceneKit adds one blur × bloomIntensity
+      b.threshold = +(cam.bloomThreshold ?? 1); b.radius = Math.max(0, Math.min(1, (+(cam.bloomBlurRadius ?? 4)) / 30));
       b.blendMaterial.colorWrite = !!tmat;            // with a technique it is added into the scene picture; else the last pass adds it
       b.render(r, null, src, 0, false);
       if (!tmat) bloomTex = b.renderTargetsHorizontal[0].texture;
@@ -9443,7 +9472,7 @@ class LinearGradient extends View {
     return `linear-gradient(${+(a * 180 / Math.PI).toFixed(3)}deg, ${this.gradient.$cssStops(s => t0 + s * (t1 - t0))})`;
   }
   $bg() { return { background: this.css }; }
-  $canvas(g, r) { const [x0, y0] = $swUnit(this.startPoint), [x1, y1] = $swUnit(this.endPoint); return this.gradient.$canvasStops(g.createLinearGradient(r.x + x0 * r.width, r.y + y0 * r.height, r.x + x1 * r.width, r.y + y1 * r.height)); }
+  $canvas(g, r) { const [x0, y0] = $swUnit(this.startPoint), [x1, y1] = $swUnit(this.endPoint); return this.gradient.$canvasStops(g.createLinearGradient(r.minX + x0 * r.width, r.minY + y0 * r.height, r.minX + x1 * r.width, r.minY + y1 * r.height)); }
 }
 class RadialGradient extends View {
   constructor(o, extra) {
@@ -9456,7 +9485,7 @@ class RadialGradient extends View {
     return `radial-gradient(circle ${e}px at ${cx * 100}% ${cy * 100}%, ${this.gradient.$cssStops(t => s + t * (e - s), 'px')})`;
   }
   $bg() { return { background: this.css }; }
-  $canvas(g, r) { const [cx, cy] = $swUnit(this.center), x = r.x + cx * r.width, y = r.y + cy * r.height; return this.gradient.$canvasStops(g.createRadialGradient(x, y, this.startRadius, x, y, this.endRadius)); }
+  $canvas(g, r) { const [cx, cy] = $swUnit(this.center), x = r.minX + cx * r.width, y = r.minY + cy * r.height; return this.gradient.$canvasStops(g.createRadialGradient(x, y, this.startRadius, x, y, this.endRadius)); }
 }
 class AngularGradient extends View {
   constructor(o, extra) {
@@ -9474,7 +9503,7 @@ class AngularGradient extends View {
     const [cx, cy] = $swUnit(this.center);
     if (!g.createConicGradient) return $swCss(this.gradient.stops[0]?.color);
     const span = (this.endAngle.radians - this.startAngle.radians) / (Math.PI * 2);
-    const cg = g.createConicGradient(this.startAngle.radians, r.x + cx * r.width, r.y + cy * r.height);
+    const cg = g.createConicGradient(this.startAngle.radians, r.minX + cx * r.width, r.minY + cy * r.height);
     for (const s of this.gradient.stops) cg.addColorStop(Math.min(1, Math.max(0, s.location * span)), $swCss(s.color));
     return cg;
   }
@@ -9615,7 +9644,7 @@ class Capsule extends Shape {
   $radius() { return '9999px'; }
 }
 class Circle extends Shape {
-  path(o) { const r = o.in, d = Math.min(r.width, r.height); return new Path({ ellipseIn: CGRect(r.x + (r.width - d) / 2, r.y + (r.height - d) / 2, d, d) }); }
+  path(o) { const r = o.in, d = Math.min(r.width, r.height); return new Path({ ellipseIn: CGRect(r.minX + (r.width - d) / 2, r.minY + (r.height - d) / 2, d, d) }); }
   $radius() { return '50%'; }
   get $circle() { return true; }
 }
@@ -9626,7 +9655,7 @@ class Ellipse extends Shape {
 class ContainerRelativeShape extends RoundedRectangle { constructor() { super({ cornerRadius: 12 }); } }
 class $InsetShape extends Shape {
   constructor(s, by) { super(); this.s = s; this.by = by; }
-  path(o) { const r = o.in; return this.s.path({ in: CGRect(r.x + this.by, r.y + this.by, Math.max(0, r.width - 2 * this.by), Math.max(0, r.height - 2 * this.by)) }); }
+  path(o) { const r = o.in; return this.s.path({ in: CGRect(r.minX + this.by, r.minY + this.by, Math.max(0, r.width - 2 * this.by), Math.max(0, r.height - 2 * this.by)) }); }
   $radius() { const r = this.s.$radius(); if (r == null) return null; if (r.endsWith('px') && r !== '9999px') return Math.max(0, parseFloat(r) - this.by) + 'px'; return r; }
   get $inset() { return this.by + (this.s.$inset ?? 0); }
   get $sk() { return 'I' + this.by + this.s.$sk; }
@@ -9640,7 +9669,7 @@ class $TrimShape extends Shape {
 class $XformShape extends Shape {
   constructor(s, x) { super(); this.s = s; this.x = x; }
   path(o) {
-    const r = o.in, [ax, ay] = $swUnit(this.x.anchor), px = r.x + ax * r.width, py = r.y + ay * r.height;
+    const r = o.in, [ax, ay] = $swUnit(this.x.anchor), px = r.minX + ax * r.width, py = r.minY + ay * r.height;
     let t = new CGAffineTransform({ translationX: px, y: py });
     if (this.x.angle) t = t.rotated({ by: this.x.angle.radians }); else t = t.scaledBy({ x: this.x.scale, y: this.x.scale });
     t = t.translatedBy({ x: -px, y: -py });
@@ -9729,7 +9758,7 @@ class GraphicsContext {
     const g = this.$begin();
     if (im.interp === 'none') g.imageSmoothingEnabled = false;
     if (typeof CGContext !== 'undefined' && ui.cgImage) CGContext.prototype.$drawImage.call({ $g: g, $st: { blend: 'normal' } }, ui.cgImage, r, false, ui.imageOrientation);
-    else if (ui.$el) g.drawImage(ui.$el, r.x, r.y, r.width, r.height);
+    else if (ui.$el) g.drawImage(ui.$el, r.minX, r.minY, r.width, r.height);
     g.restore();
   }
   $drawText(t, o) {
