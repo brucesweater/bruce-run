@@ -1449,6 +1449,23 @@ class DispatchQueue {
 }
 DispatchQueue.main = new DispatchQueue({ label: 'com.apple.main-thread' });
 DispatchQueue.$global = new DispatchQueue({ label: 'global' });
+/** Web-only: work the Swift does on a background thread, cut into steps that run one slot per drawn frame (each slot right after a
+ *  frame, steps run while the slot is under `budget` ms), so a long job (a city painted ahead) costs several short frames instead of
+ *  one long stall. steps: functions; done(results in order). While the page is hidden (no frames) slots come from timers. */
+const $bgSteps = (steps, done, budget = 6) => {
+  const out = []; let i = 0;
+  const slot = () => {
+    const t0 = performance.now();
+    while (i < steps.length) { const f = steps[i++]; try { out.push(f()); } catch (e) { console.error(e); out.push(undefined); } if (performance.now() - t0 > budget) break; }
+    if (i < steps.length) { $bgSlot(slot); return; }
+    try { done(out); } catch (e) { console.error(e); }
+  };
+  $bgSlot(slot);
+};
+const $bgSlot = fn => {
+  if (typeof requestAnimationFrame !== 'function' || (typeof document !== 'undefined' && document.hidden)) { setTimeout(fn, 0); return; }
+  requestAnimationFrame(() => setTimeout(fn, 0));      // (after this frame's drawing: the slot does not delay it)
+};
 
 /** A semaphore on one thread: wait() cannot block, so it succeeds when a signal is waiting and otherwise reports 'timedOut'. */
 class DispatchSemaphore {
@@ -1542,8 +1559,10 @@ NotificationCenter.default = new NotificationCenter();
 
 class ProcessInfo {
   constructor() { Object.freeze(this); }
-  /** thermalState is {rawValue: 0, case: 'nominal'}: browsers do not tell. */
-  get thermalState() { return ProcessInfo.$nominal; }
+  /** thermalState: browsers do not tell the temperature, so a weak machine (school Chromebook) reports itself warm instead -
+   *  fair (1) or serious (2), set by $SCNPerf from the GPU, cores, memory and the first seconds' frame times - and the game's own
+   *  fitToHeat picks its lighter settings (no antialiasing, smaller picture; at 2: 30 fps). Nominal on a fast machine. */
+  get thermalState() { return ProcessInfo.$states[ProcessInfo.$heat] ?? ProcessInfo.$nominal; }
   get isLowPowerModeEnabled() { return false; }
   get systemUptime() { return CACurrentMediaTime(); }
   get processorCount() { return globalThis.navigator?.hardwareConcurrency ?? 4; }
@@ -1556,6 +1575,10 @@ class ProcessInfo {
   get globallyUniqueString() { return globalThis.crypto?.randomUUID?.() ?? String(Math.random()).slice(2); }
 }
 ProcessInfo.$nominal = Object.freeze({ rawValue: 0, case: 'nominal', toString() { return 'nominal'; } });
+ProcessInfo.$states = [ProcessInfo.$nominal, ...['fair', 'serious', 'critical'].map((c, i) => Object.freeze({ rawValue: i + 1, case: c, toString() { return c; } }))];
+ProcessInfo.$heat = 0;
+/** Web-only: sets the reported thermal state (0-3) and tells the game as iOS does. */
+ProcessInfo.$setHeat = h => { if (h === ProcessInfo.$heat) return; ProcessInfo.$heat = h; NotificationCenter.default.post({ name: ProcessInfo.thermalStateDidChangeNotification, object: null }); };
 ProcessInfo.processInfo = new ProcessInfo();
 ProcessInfo.thermalStateDidChangeNotification = 'NSProcessInfoThermalStateDidChangeNotification';
 ProcessInfo.powerStateDidChangeNotification = 'NSProcessInfoPowerStateDidChangeNotification';
@@ -5357,6 +5380,7 @@ function $scnOrderLists(r) {
       const sort = list.sort;
       list.sort = (a, b) => {
         const O = list.opaque, T = list.transparent;
+        if ($SCNAsync.on && r === $SCNAsync.r) { $SCNAsync.filter(O); $SCNAsync.filter(T); }
         for (let i = T.length - 1; i >= 0; i--) if (T[i].renderOrder < 0) { O.push(T[i]); T.splice(i, 1); }
         for (let i = O.length - 1; i >= 0; i--) if (O[i].renderOrder > 0) { T.push(O[i]); O.splice(i, 1); }
         sort(a, b);
@@ -5365,6 +5389,43 @@ function $scnOrderLists(r) {
     return list;
   };
 }
+
+// MARK: shaders compiled off the frame. A material drawn for the first time (one made at a door, a pop-up, a power-up) used to
+// compile its program inside the frame: 100-1300 ms on a Chromebook. Now its objects are left out of that frame, its program is
+// started with compileAsync (KHR_parallel_shader_compile: the driver compiles on its own threads) and they are drawn from the
+// first frame after it is ready (usually 1-5 frames later). Materials prepared ahead (SCNView.prepare) already have programs and are
+// never held. OFF by default since round 5's check: with it on, the city lost its environment lighting (dark windows, black glass);
+// `?asyncShaders=1` turns it on for testing until that is fixed.
+const $SCNAsync = {
+  on: true, r: null, props: null, pending: new WeakSet(), objs: [], held: 0,
+  init(r) {
+    this.r = r; this.props = r.properties;
+    if (typeof location !== 'undefined' && new globalThis.URLSearchParams(location.search).get('asyncShaders') !== '1') this.on = false;
+    if (!r.extensions.get('KHR_parallel_shader_compile')) this.on = false;      // (no way to wait without blocking: compile in the frame as before)
+  },
+  filter(list) {
+    let j = 0;
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i], m = it.material;
+      if (this.pending.has(m) || this.props.get(m).currentProgram === undefined) { if (!this.pending.has(m)) { this.pending.add(m); this.objs.push(it.object); } this.held++; continue; }
+      list[j++] = it;
+    }
+    list.length = j;
+  },
+  /** After a frame: starts the programs of what was held. */
+  flush(view) {
+    if (!this.objs.length) return;
+    const objs = this.objs; this.objs = [];
+    const r = this.r, fake = { traverse(cb) { for (const o of objs) cb(o); }, traverseVisible() {} };
+    const was = r.getRenderTarget();
+    let pr;
+    try { r.setRenderTarget(typeof SCNPost !== 'undefined' ? SCNPost.$sceneTarget(view) : null); pr = r.compileAsync(fake, view.$camera, view.$scene3); }
+    catch (e) { $scnLogOnce(e); }
+    r.setRenderTarget(was);
+    const release = () => { for (const o of objs) { const ms = Array.isArray(o.material) ? o.material : [o.material]; for (const m of ms) this.pending.delete(m); } };
+    if (pr) pr.then(release, release); else release();
+  },
+};
 
 // MARK: fog as SceneKit draws it: factor = clamp((depth - start) / (end - start))^exponent
 
@@ -5564,6 +5625,7 @@ class SCNView extends UIView {
     this.$scale = 1.75; this.technique = null; this.sceneTime = 0; this.debugOptions = []; this.showsStatistics = false; this.allowsCameraControl = false;
     this.autoenablesDefaultLighting = false; this.isJitteringEnabled = false; this.isTemporalAntialiasingEnabled = false; this.loops = true;
     this.$last = -1; this.$needsDraw = true; this.$sizeDirty = true; this.$stats = null; this.$camKey = '';
+    this.$rest = false; this.$restDrawn = false;      // (web) $rest: set by the game (fitToHeat) when the city is covered or paused: drawn once, then not
     this.$ro = null;
     if (typeof ResizeObserver === 'function') { this.$ro = new ResizeObserver(() => { this.$sizeDirty = true; this.$layout(); }); this.$ro.observe(this.$el); }
     if (this.$canvas) {
@@ -5613,7 +5675,7 @@ class SCNView extends UIView {
     const r = new THREE.WebGLRenderer({ canvas: this.$canvas, antialias: this.antialiasingMode !== 'none', powerPreference: 'high-performance', alpha: false, stencil: false, preserveDrawingBuffer: false });
     r.outputColorSpace = THREE.SRGBColorSpace; r.toneMapping = THREE.NoToneMapping;
     r.shadowMap.enabled = true; r.shadowMap.type = THREE.PCFShadowMap;
-    $scnOrderLists(r);
+    $scnOrderLists(r); $SCNAsync.init(r); $SCNPerf.detect(r);
     this.$renderer = r; this.$sizeDirty = true; this.$layout();
     return r;
   }
@@ -5702,7 +5764,13 @@ class SCNView extends UIView {
     if (!this.$scene || this.$frame.size.width < 1 || this.$frame.size.height < 1) return;
     const continuous = this.isPlaying || this.rendersContinuously;
     if (!continuous && !this.$needsDraw) return;
-    if (continuous && this.$last >= 0) { const fps = Math.max(1, Math.min(60, this.preferredFramesPerSecond || 60)); if (now - this.$last < 1000 / fps - 4) return; }
+    if (continuous && this.$rest && this.$restDrawn) {      // (web) at rest behind a page or paused: nothing drawn; the game's update still runs, 5 times a second
+      if (now - this.$last < 200) return;
+      this.$last = now; const d = this.delegate; SCNFrame.time = now / 1000;
+      try { if (d && typeof d.renderer === 'function') d.renderer(this, { updateAtTime: now / 1000 }); } catch (e) { $scnLogOnce(e); }
+      return;
+    }
+    if (continuous && this.$last >= 0) { const fps = Math.max(1, Math.min($SCNPerf.fpsCap, this.preferredFramesPerSecond || 60)); if (now - this.$last < 1000 / fps - 4) return; }
     const gap = this.$last < 0 ? 1000 / 60 : now - this.$last; this.$last = now; this.$needsDraw = false;
     const dt = Math.min(0.25, gap > 500 ? 1 / 60 : gap / 1000), t = now / 1000;
     SCNFrame.time = t; SCNFrame.dt = dt; SCNFrame.frame++;
@@ -5712,7 +5780,9 @@ class SCNView extends UIView {
       const d = this.delegate, s = this.$scene;
       if (d && typeof d.renderer === 'function') d.renderer(this, { willRenderScene: s, atTime: t });
       this.$draw(cam, t);
-      if (continuous) $SCNAuto.frame(this, gap);
+      $SCNAsync.flush(this);
+      if (continuous) { $SCNAuto.frame(this, gap); if (!this.$rest && (this.preferredFramesPerSecond || 60) >= 50) $SCNPerf.frame(gap); }
+      this.$restDrawn = !!this.$rest;
       if (d && typeof d.renderer === 'function') d.renderer(this, { didRenderScene: s, atTime: t });
       $scnRunHooks(SCNFrame.$after, this, t, dt);
       if (this.showsStatistics) this.$showStats(now);
@@ -5786,6 +5856,21 @@ class SCNView extends UIView {
     pr.then(() => finish(true), e => { $scnLogOnce(e); finish(false); });
     return true;
   }
+  /** Web-only: compiles ahead the programs `nodes` will need after a later change of their materials (shader modifiers set at a
+   *  door: styleHero). change() makes the change and returns a function that undoes it; both are applied, the nodes compiled in
+   *  between. three keeps every program a material has had, so when the game makes the change for real nothing compiles. */
+  $compileVariant(nodes, change) {
+    const r = this.$renderer; if (!r || !this.$scene3) return;
+    const undo = change(); if (typeof undo !== 'function') return;
+    const was = r.getRenderTarget();
+    try {
+      $scnFlushMaterials();
+      r.setRenderTarget(typeof SCNPost !== 'undefined' ? SCNPost.$sceneTarget(this) : null);
+      const cam = this.$syncCamera();
+      for (const n of nodes) if (n?.$obj) r.compile(n.$obj, cam, this.$scene3);
+    } catch (e) { $scnLogOnce(e); }
+    r.setRenderTarget(was); undo(); $scnFlushMaterials();
+  }
   /** Lets go of the renderer and the scene's GPU resources. */
   $destroy() { $SCNLoop.delete(this); this.scene = null; this.$ro?.disconnect(); this.$renderer?.dispose(); this.$renderer = null; }
 }
@@ -5824,6 +5909,57 @@ const $SCNAuto = {
     console.log(`BR auto quality: ${Math.round(late * 100)}% of frames late, down to level ${this.level}`);
   },
 };
+/** Weak machines (school Chromebooks), told apart at boot and in the first seconds of drawing, start lighter:
+ *  tier 0 (fast: the iPhone look) · 1 (weak: reported thermal state fair → the game drops antialiasing and draws a slightly smaller
+ *  picture; pixel ratio ≤ 1.25; bloom at half size, no depth of field; shadow maps ≤ 1024) · 2 (very weak: thermal serious → the
+ *  game draws 30 fps at a smaller scale; pixel ratio 1; no post targets, so no bloom; no backdrop blur; shadow maps 512).
+ *  Boot: the GPU's name (WEBGL_debug_renderer_info: software renderers, Intel HD/UHD, Mali, PowerVR, Adreno ≤ 5xx...), cores
+ *  (navigator.hardwareConcurrency) and memory (navigator.deviceMemory). Then while the run draws continuously, a 4 s count of
+ *  frame gaps: a median over 24 ms (it cannot hold 60) steps one tier down, at most twice. `?perf=0|1|2` fixes the tier. */
+const $SCNPerf = {
+  tier: 0, fixed: false, gpu: '', cores: 0, mem: 0, fpsCap: 60, gaps: [], t: 0, steps: 0,
+  detect(r) {
+    try {
+      const gl = r.getContext(), ext = gl.getExtension('WEBGL_debug_renderer_info');
+      this.gpu = String(ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
+    } catch { this.gpu = ''; }
+    const nav = globalThis.navigator ?? {};
+    this.cores = nav.hardwareConcurrency || 4; this.mem = nav.deviceMemory || 8;
+    const g = this.gpu;
+    let tier = 0;
+    if (/swiftshader|llvmpipe|softpipe|software|basic render|microsoft basic/i.test(g)) tier = 2;
+    else {
+      let score = 0;
+      if (/mali|powervr|vivante|videocore|adreno[^0-9]*[1-5]\d\d\b|intel.*(hd graphics|uhd graphics|gma|iris\(tm\) graphics 5|celeron|pentium|atom)|apollolake|geminilake|jasperlake|mediatek|img /i.test(g)) score++;
+      if (this.cores <= 4) score++;
+      if (this.cores <= 2) score++;
+      if (this.mem <= 4) score++;
+      if (this.mem <= 2) score++;
+      tier = score >= 3 ? 2 : score >= 1 ? 1 : 0;
+    }
+    const q = typeof location !== 'undefined' ? new globalThis.URLSearchParams(location.search).get('perf') : null;
+    if (q != null && q !== '' && !isNaN(+q)) { tier = Math.max(0, Math.min(2, +q | 0)); this.fixed = true; }
+    this.set(tier);
+    console.log(`BR perf tier ${this.tier} (gpu "${g}", ${this.cores} cores, ${this.mem} GB)`);
+  },
+  set(tier) {
+    this.tier = tier;
+    SCNView.$maxPixelRatio = [1.5, 1.25, 1][tier];
+    $SCNShadowCap.size = [2048, 1024, 512][tier];
+    this.fpsCap = tier >= 2 ? 30 : 60;
+    if (!$SCNAuto.fixed || !$SCNAuto.started) { if (!$SCNAuto.started) $SCNAuto.start(); if (!$SCNAuto.fixed) { const lv = [0, 1, 3][tier]; if (lv > $SCNAuto.level) $SCNAuto.set(lv); } }
+    ProcessInfo.$setHeat(tier);
+    for (const v of $SCNLoop.views) v.$sizeDirty = true;
+  },
+  frame(gap) {
+    if (this.fixed || this.tier >= 2 || this.steps >= 2 || gap > 250) return;
+    this.gaps.push(gap); this.t += gap;
+    if (this.t < 4000) return;
+    const v = this.gaps.sort((a, b) => a - b), med = v[v.length >> 1];
+    this.gaps = []; this.t = 0;
+    if (med > 24) { this.steps++; this.set(this.tier + 1); console.log(`BR perf: median frame ${med.toFixed(1)} ms, down to tier ${this.tier}`); }
+  },
+};
 const $SCNClear = new THREE.Color();
 const $SCNPrepGeo = { g: null };
 /** Textures of prepared objects, uploaded to the GPU a few per frame after rendering (about 4 ms a frame), so the first frame that
@@ -5857,8 +5993,8 @@ const $SCNLoop = {
   delete(v) { this.views.delete(v); },
   tick(now) {
     const L = $SCNLoop;
-    for (const v of L.views) { try { v.$tick(now); } catch (e) { $scnLogOnce(e); } }
-    $SCNTexQueue.step();
+    const hidden = typeof document !== 'undefined' && document.hidden;      // (a hidden tab draws nothing, even where the browser still runs frames)
+    if (!hidden) { for (const v of L.views) { try { v.$tick(now); } catch (e) { $scnLogOnce(e); } } $SCNTexQueue.step(); }
     if (now - L.sweepAt > 5000) {   // prepared nodes never added to a scene are let go after 30 s
       L.sweepAt = now;
       for (const n of $SCNPrepared) { if (n.$obj === null || n.$parent || n.$prepAt === 0) { $SCNPrepared.delete(n); continue; } if (now - n.$prepAt > 30000) { $scnUnrealize(n); $SCNPrepared.delete(n); } }
@@ -6288,7 +6424,7 @@ class SCNMaterial {
       if (em.$tex(true)) R.emMap = true; else if ($scnIsColor(em.$c) ? em.$c.r + em.$c.g + em.$c.b > 0 : typeof em.$c === 'number' && em.$c > 0) R.em = true;
     }
     if (mu.$tex(true)) { R.mulMap = true; R.mul = true; }
-    else if (mu.$c != null && !(($scnIsColor(mu.$c) && mu.$c.r >= 0.999 && mu.$c.g >= 0.999 && mu.$c.b >= 0.999) && mu.intensity === 1)) R.mul = true;
+    else R.mul = true;      // (always: a white multiply costs one product, and a tint set after prepare() no longer recompiles the material at a door)
     this.$R = R;
     const parts = [k, R.em ? 'e' : '', R.emMap ? 'E' : '', R.mul ? 'm' : '', R.mulMap ? 'M' : ''];
     if (mods) for (const [entry, src] of mods) if (src != null) parts.push(entry[0] + $SCNMods.id(src));
@@ -6367,7 +6503,7 @@ class SCNMaterial {
     if (R.mul) {
       const mu = this.$multiply;
       if (R.mulMap) { const mt = mu.$tex(true); u.scnMulMap.value = mt; if (mt) u.scnMulMat.value.copy(mt.matrix); u.scnMul.value.setScalar(mu.intensity); }
-      else $scnColor(mu.$c, u.scnMul.value, mu.intensity);
+      else if (mu.$c == null) u.scnMul.value.setRGB(1, 1, 1); else $scnColor(mu.$c, u.scnMul.value, mu.intensity);
     }
     // normal map (lit models)
     if (k === 'standard' || k === 'lambert' || k === 'phong') {
@@ -7787,13 +7923,13 @@ function $swItem(s, d, axis) {
   const fx = d.$spacer ? (axis === 'h' ? $SW_H : axis === 'v' ? $SW_V : 0) : d.$div ? (axis === 'h' ? $SW_V : $SW_H) : d.fx;
   switch (axis) {
     case 'h':
-      s.flex = fx & $SW_H ? '1 1 0px' : d.fw || d.ns ? '0 0 auto' : '0 1 auto';
+      s.flex = fx & $SW_H ? (d.$spacer ? '1 1 0px' : '1000 1 0px') : d.fw || d.ns ? '0 0 auto' : '0 1 auto';      // (a Spacer gets what greedy siblings leave: SwiftUI sizes it last)
       if (s.minWidth == null && d.leaf && d.tl <= 6) s.minWidth = 'max-content';      // a short word ("NEW", "×2") keeps its width: SwiftUI sizes the least flexible children of a row first
       if (s.minWidth == null) s.minWidth = d.sp != null ? d.sp + 'px' : '0px';
       if (fx & $SW_V) s.alignSelf = 'stretch';
       break;
     case 'v':
-      s.flex = fx & $SW_V ? '1 1 0px' : '0 0 auto';
+      s.flex = fx & $SW_V ? (d.$spacer ? '1 1 0px' : '1000 1 0px') : '0 0 auto';
       if (s.minHeight == null) s.minHeight = d.sp != null ? d.sp + 'px' : '0px';
       if (fx & $SW_H) s.alignSelf = 'stretch'; else if (!d.fw && s.maxWidth == null) s.maxWidth = '100%';
       break;
@@ -10100,6 +10236,8 @@ const $SF_ICONS = {
   "hand.raised.fill": "M216,104v48a88,88,0,0,1-176,0V64a16,16,0,0,1,32,0v56a8,8,0,0,0,16,0V32a16,16,0,0,1,32,0v80a8,8,0,0,0,16,0V48a16,16,0,0,1,32,0v80.67A48.08,48.08,0,0,0,128,176a8,8,0,0,0,16,0,32,32,0,0,1,32-32,8,8,0,0,0,8-8V104a16,16,0,0,1,32,0Z",
   "hand.tap.fill": "M64,64a48,48,0,0,1,96,0,8,8,0,0,1-16,0,32,32,0,0,0-64,0,8,8,0,0,1-16,0Zm143.23,56c-8.61.4-15.23,7.82-15.23,16.43v7.28a8.17,8.17,0,0,1-7.47,8.25,8,8,0,0,1-8.53-8V120.45c0-8.61-6.62-16-15.23-16.43A16,16,0,0,0,144,120v15.73a8.17,8.17,0,0,1-7.47,8.25,8,8,0,0,1-8.53-8V64.45c0-8.61-6.62-16-15.23-16.43A16,16,0,0,0,96,64V183.74a8.19,8.19,0,0,1-6.72,8.16l-.12,0a6.09,6.09,0,0,1-6-3.09l-21-36.44c-4.3-7.46-13.74-10.57-21.4-6.62A16,16,0,0,0,34.15,168L65.1,228.05A8,8,0,0,0,72,232H208a8,8,0,0,0,7.16-4.42c.36-.72,8.84-15.06,8.84-40.65V136A16,16,0,0,0,207.23,120Z",
   "hanger": "M244,168,148,96l19.2-14.4A12,12,0,0,0,172,72a44,44,0,0,0-87.66-5.48,12,12,0,1,0,23.82,3,20,20,0,0,1,39.09-2.92L121,86.24c-.15.1-.29.21-.43.32L12,168a20,20,0,0,0,12,36H232a20,20,0,0,0,12-36ZM36,180l92-69,92,69Z",
+  "iphone": "M176,12H80A28,28,0,0,0,52,40V216a28,28,0,0,0,28,28h96a28,28,0,0,0,28-28V40A28,28,0,0,0,176,12ZM76,76H180V180H76Zm4-40h96a4,4,0,0,1,4,4V52H76V40A4,4,0,0,1,80,36Zm96,184H80a4,4,0,0,1-4-4V204H180v12A4,4,0,0,1,176,220Z",
+  "lifepreserver.fill": "M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24ZM96,128a32,32,0,1,1,32,32A32,32,0,0,1,96,128Zm88.28-67.6L155.79,88.9a47.84,47.84,0,0,0-55.58,0L71.72,60.4a87.83,87.83,0,0,1,112.56,0ZM71.72,195.6l28.49-28.5a47.84,47.84,0,0,0,55.58,0l28.49,28.5a87.83,87.83,0,0,1-112.56,0Z",
   "heart": "M178,36c-20.09,0-37.92,7.93-50,21.56C115.92,43.93,98.09,36,78,36a66.08,66.08,0,0,0-66,66c0,72.34,105.81,130.14,110.31,132.57a12,12,0,0,0,11.38,0C138.19,232.14,244,174.34,244,102A66.08,66.08,0,0,0,178,36Zm-5.49,142.36A328.69,328.69,0,0,1,128,210.16a328.69,328.69,0,0,1-44.51-31.8C61.82,159.77,36,131.42,36,102A42,42,0,0,1,78,60c17.8,0,32.7,9.4,38.89,24.54a12,12,0,0,0,22.22,0C145.3,69.4,160.2,60,178,60a42,42,0,0,1,42,42C220,131.42,194.18,159.77,172.51,178.36Z",
   "heart.fill": "M240,102c0,70-103.79,126.66-108.21,129a8,8,0,0,1-7.58,0C119.79,228.66,16,172,16,102A62.07,62.07,0,0,1,78,40c20.65,0,38.73,8.88,50,23.89C139.27,48.88,157.35,40,178,40A62.07,62.07,0,0,1,240,102Z",
   "heart.text.square.fill": "M240,98a57.63,57.63,0,0,1-17,41L133.7,229.62a8,8,0,0,1-11.4,0L33,139a58,58,0,0,1,82-82.1L128,69.05l13.09-12.19A58,58,0,0,1,240,98Z",
@@ -13315,13 +13453,12 @@ extend(Art, class {
   /// Paints everything a city needs before he gets there, off the render thread, so that stepping through a door does not cost a frame.
   static warm(t, opts, done) {
     [opts, done] = tail(opts, done, 'then');
-    DispatchQueue.global().async(() => {
-      const all = [Art.sky(t.a), Art.sky(t.b), Art.horizon(t.place, {lit: false}), Art.horizon(t.place, {lit: true}), Art.crateSkin(t.place), Art.wallSkin(t.place), Art.wallSkin(t.place, {lit: true})];
-      for (let i = 0; i < 3; i++) { all.append(Art.facade(t.place, i, {lit: false})); all.append(Art.facade(t.place, i, {lit: true})); }
-      all.append(Art.facade(Place.desMoines, 2, {lit: false})); all.append(Art.facade(Place.desMoines, 2, {lit: true}));      // glass for the landmarks
-      all.append(Art.deck(t)); for (const k of Art.skinNames(t.place)) { all.append(Art.skin(k)); }                           // the ground, the roofs and walls of its own buildings
-      done(all);
-    });
+    // (web: one picture per step, spread over frames by $bgSteps - the Swift paints them on a background thread)
+    const jobs = [() => Art.sky(t.a), () => Art.sky(t.b), () => Art.horizon(t.place, {lit: false}), () => Art.horizon(t.place, {lit: true}), () => Art.crateSkin(t.place), () => Art.wallSkin(t.place), () => Art.wallSkin(t.place, {lit: true})];
+    for (let i = 0; i < 3; i++) { jobs.push(() => Art.facade(t.place, i, {lit: false})); jobs.push(() => Art.facade(t.place, i, {lit: true})); }
+    jobs.push(() => Art.facade(Place.desMoines, 2, {lit: false})); jobs.push(() => Art.facade(Place.desMoines, 2, {lit: true}));      // glass for the landmarks
+    jobs.push(() => Art.deck(t)); for (const k of Art.skinNames(t.place)) { jobs.push(() => Art.skin(k)); }                           // the ground, the roofs and walls of its own buildings
+    $bgSteps(jobs, all => done(all));
   }
 });
 
@@ -13543,6 +13680,7 @@ class Game extends NSObject {
     const covered = this.phase === Phase.menu && (this.isSettings || this.state.options);
     this.lock.lock(); const resting = this.restful; this.lock.unlock();
     v.preferredFramesPerSecond = this.miniOn ? 2 : hot >= 2 || covered || resting ? 30 : 60;
+    v.$rest = this.miniOn || covered || (this.paused && this.phase === Phase.playing);      // (web) covered or paused: the last picture stays and nothing is drawn (a school laptop stays cool)
     this.lock.lock(); this.paceFps = v.preferredFramesPerSecond; this.lock.unlock();
     NSLog("BR heat %d, pace %d: drawing at %.2fx, %d fps", hot, slow, v.contentScaleFactor, v.preferredFramesPerSecond);
   }
@@ -17321,16 +17459,25 @@ extend(Game, class {
     Art.warm(Theme.all[to], images => {
       const t = Theme.all[to];
       let mats = images.map(img => { const m = new SCNMaterial(); m.diffuse.contents = img; return m; });
-      const city = Scenery.built(t);
-      World.paintAhead(t.place);                                            // its course's trains and containers too
-      const marks = this.buildLandmarks(t.place);
-      const props = Models.used({by: t.place}).compactMap(x => Models.node(x));
-      const sky = Game.skyline(t.place); mats.append(sky);
-      mats.append_contentsOf(Art.decodingAhead({for: to}, () => Game.look(t)));
-      if (Theme.partner(to) === Theme.index) { const here = Theme.current; mats.append_contentsOf(Art.decodingAhead({for: here.place.rawValue}, () => Game.look(here))); }      // the half he is in, too: so the way back decodes nothing either
+      let city, marks, props, sky;
+      // (web: each piece in its own step, spread over frames by $bgSteps - the Swift builds them on a background thread)
+      $bgSteps([
+        () => { city = Scenery.built(t); },
+        () => { World.paintAhead(t.place); },                               // its course's trains and containers too
+        () => { marks = this.buildLandmarks(t.place); },
+        () => { props = Models.used({by: t.place}).compactMap(x => Models.node(x)); },
+        () => { sky = Game.skyline(t.place); mats.append(sky); },
+        () => { mats.append_contentsOf(Art.decodingAhead({for: to}, () => Game.look(t))); },
+        () => { if (Theme.partner(to) === Theme.index) { const here = Theme.current; mats.append_contentsOf(Art.decodingAhead({for: here.place.rawValue}, () => Game.look(here))); } },      // the half he is in, too: so the way back decodes nothing either
+      ], () => this.$warmed(to, t, mats, city, marks, props, sky));
+    });
+  }
+  $warmed(to, t, mats, city, marks, props, sky) {
+    {
       this.lock.lock();
       if (!(this.warmingFor === to)) { this.lock.unlock(); return; }       // something else asked for since (a door, the switch): this one is not wanted
       this.nextScenery = tup({theme: to, made: city}); this.nextMarks = marks; this.nextSkyline = tup({place: t.place, mat: sky}); this.lock.unlock();
+      this.$heroAhead(t.place);
       const prepAt = CFAbsoluteTimeGetCurrent();
       NSLog("BR prep %@ start", t.name);
       this.view?.prepare([...mats, city.root, marks.root, ...props], _ => {      // its shaders compiled: only now is a switch to it smooth
@@ -17338,6 +17485,21 @@ extend(Game, class {
         this.lock.lock(); if (this.nextScenery?.[0] === to) { this.preparedFor = to; } this.lock.unlock();
       });
       DispatchQueue.main.async(() => { this.warmed = mats; });
+    }
+  }
+  /// (web) His own materials as styleHero will dress them in that place (printed, inked, glitched...), compiled with the city:
+  /// set at the door, the fragment modifier compiled three programs there (0.8 s on a Chromebook).
+  $heroAhead(place) {
+    if (this.hero == null || this.view == null || UserDefaults.standard.bool({forKey: "plainHero"})) return;
+    if ([Outfit.sketch, Outfit.pixelBruce, Outfit.hologram, Outfit.shadow, Outfit.glitch, Outfit.stick].contains(this.wearing)) return;      // (his outfit's own look wins there)
+    const frag = place === Place.broken ? Game.glitchHeroShader : place === Place.silhouette ? Art.silhouetteRim : place === Place.ukiyoe ? Game.woodblockShader : place === Place.inkWash ? Game.inkHeroShader : place === Place.thermal ? Game.heatHeroShader : null;
+    if (frag == null) return;
+    const found = [];
+    this.hero.root.enumerateHierarchy((n, _) => { for (const m of n.geometry?.materials ?? []) { if (m.lightingModel === 'physicallyBased' && !found.contains(m)) found.append(m); } });
+    this.view.$compileVariant([this.hero.root], () => {
+      const was = found.map(m => m.shaderModifiers);
+      for (const m of found) { const d = new Map(m.shaderModifiers ?? new Map()); d.set('fragment', frag); m.shaderModifiers = d; }
+      return () => { found.forEach((m, i) => { m.shaderModifiers = was[i]; }); };
     });
   }
   /// The city he is in, and its other half if it is one of a pair: what is kept painted.
@@ -39697,6 +39859,7 @@ const DEBUG = false; const NSLog = () => {};
 function Int(x) { return Math.trunc(+x); }
 ${tail.toString()}
 ${rounded.toString()}
+${div.toString()}
 const Float = { random: (a, b) => a + Math.random() * (b - a) }, Double = Float, CGFloat = Float;
 const def = (o, k, get) => Object.defineProperty(o, k, { get, configurable: true });
 def(Array.prototype, 'count', function () { return this.length; }); def(Array.prototype, 'first', function () { return this[0]; });
