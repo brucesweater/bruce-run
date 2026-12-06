@@ -22,16 +22,19 @@
     <div class="start-bar" aria-hidden="true"><div class="start-fill" id="start-fill"></div></div>
     <button class="start-play" id="start-play" type="button" disabled>Play</button>
     <ul class="start-keys">
-      <li><kbd>←</kbd><kbd>→</kbd> or <kbd>A</kbd><kbd>D</kbd> change lane</li>
-      <li><kbd>↑</kbd> <kbd>W</kbd> or <kbd>Space</kbd> jump</li>
-      <li><kbd>↓</kbd> or <kbd>S</kbd> slide</li>
-      <li><kbd>Enter</kbd> start a run</li>
-      <li>Mouse or finger: swipe to move, click or tap to jump</li>
+      <li class="k"><kbd>←</kbd><kbd>→</kbd> or <kbd>A</kbd><kbd>D</kbd> change lane</li>
+      <li class="k"><kbd>↑</kbd> <kbd>W</kbd> or <kbd>Space</kbd> jump</li>
+      <li class="k"><kbd>↓</kbd> or <kbd>S</kbd> slide</li>
+      <li class="k"><kbd>Enter</kbd> run · <kbd>P</kbd> or <kbd>Esc</kbd> pause · <kbd>M</kbd> sound</li>
+      <li class="m">Mouse or finger: swipe to move, click or tap to jump</li>
+      <li class="t">Swipe left or right to change lane</li>
+      <li class="t">Swipe up or tap to jump, swipe down to slide</li>
     </ul>
     <p class="start-note" id="start-note"></p>
     <p class="start-app"><a href="https://apps.apple.com/app/id6827835863" target="_blank" rel="noopener">Get Bruce Run on the iPhone</a></p>
   </div>
 </div>
+<div id="turn" aria-hidden="true"><div class="turn-col"><div class="turn-phone"></div><p>Turn your phone upright to play</p></div></div>
 <noscript><p class="nojs">Bruce Run needs JavaScript turned on.</p></noscript>
 <script type="module" src="./game.js"></script>
 </body>

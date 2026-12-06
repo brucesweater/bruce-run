@@ -53,8 +53,8 @@ function fields(Type, init) {
 function extend(Target, Mixin) {
   const copy = (from, to, skip, what) => {
     for (const k of Reflect.ownKeys(from)) {
-      if (skip.includes(k)) continue;
-      if (DEBUG && Object.prototype.hasOwnProperty.call(to, k)) console.warn(`extend: ${Target.name}${what}${String(k)} is defined twice`);
+      if (skip.includes(k) && !((k === 'name' || k === 'length') && typeof from[k] === 'function')) continue;      // (a static method called name/length is copied: World.name(r))
+      if (DEBUG && Object.prototype.hasOwnProperty.call(to, k) && k !== 'name' && k !== 'length') console.warn(`extend: ${Target.name}${what}${String(k)} is defined twice`);
       Object.defineProperty(to, k, Object.getOwnPropertyDescriptor(from, k));
     }
   };
@@ -5380,7 +5380,7 @@ function $scnOrderLists(r) {
       const sort = list.sort;
       list.sort = (a, b) => {
         const O = list.opaque, T = list.transparent;
-        if ($SCNAsync.on && r === $SCNAsync.r) { $SCNAsync.filter(O); $SCNAsync.filter(T); }
+        if ($SCNAsync.on && r === $SCNAsync.r && scene.$sceneOf) { $SCNAsync.filter(O); $SCNAsync.filter(T); }   // (only a game scene: PMREM / post passes render once and must never be held)
         for (let i = T.length - 1; i >= 0; i--) if (T[i].renderOrder < 0) { O.push(T[i]); T.splice(i, 1); }
         for (let i = O.length - 1; i >= 0; i--) if (O[i].renderOrder > 0) { T.push(O[i]); O.splice(i, 1); }
         sort(a, b);
@@ -5394,38 +5394,84 @@ function $scnOrderLists(r) {
 // compile its program inside the frame: 100-1300 ms on a Chromebook. Now its objects are left out of that frame, its program is
 // started with compileAsync (KHR_parallel_shader_compile: the driver compiles on its own threads) and they are drawn from the
 // first frame after it is ready (usually 1-5 frames later). Materials prepared ahead (SCNView.prepare) already have programs and are
-// never held. OFF by default since round 5's check: with it on, the city lost its environment lighting (dark windows, black glass);
-// `?asyncShaders=1` turns it on for testing until that is fixed.
+// never held. Only lists of a game scene (scene.$sceneOf) are filtered: round 5 also held the PMREM generator's one-shot passes, so the
+// environment map came out black (dark windows, black glass). ON by default again (round 6A); `?asyncShaders=0` turns it off.
 const $SCNAsync = {
   on: true, r: null, props: null, pending: new WeakSet(), objs: [], held: 0,
   init(r) {
     this.r = r; this.props = r.properties;
-    if (typeof location !== 'undefined' && new globalThis.URLSearchParams(location.search).get('asyncShaders') !== '1') this.on = false;
+    if (typeof location !== 'undefined' && new globalThis.URLSearchParams(location.search).get('asyncShaders') === '0') this.on = false;      // (`?asyncShaders=0` turns it off)
     if (!r.extensions.get('KHR_parallel_shader_compile')) this.on = false;      // (no way to wait without blocking: compile in the frame as before)
   },
+  // Round 6A: also held (a) a material whose version changed since its last program (shader modifiers set at a theme switch after
+  // prepare(): 20 programs, 1.6 s in one frame at throttle 4) - at most once per 250 ms per material, so one that changes every
+  // frame is hidden one frame in eight at worst (none does: DEBUG warns at 20 holds); (b) an object whose material has a picture never uploaded: the pictures go up one by one
+  // after the frames (texQ, about 6 ms or one picture a frame) instead of five 1024 px uploads in one frame (280 ms).
+  vAt: new WeakMap(), vN: new WeakMap(), heldV: 0, often: [], texOK: new WeakSet(), texN: new WeakMap(), texQ: [], texSeen: new WeakSet(), now: 0,
+  TEXKEYS: ['map', 'emissiveMap', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'alphaMap', 'bumpMap', 'specularMap', 'lightMap'],
+  needsTex(m) {
+    let need = false;
+    for (let k = 0; k < this.TEXKEYS.length; k++) {
+      const t = m[this.TEXKEYS[k]]; if (!t || !t.isTexture || t.isRenderTargetTexture || t.version === 0) continue;
+      const img = t.image; if (!img || img.complete === false || !(img.width > 0 || img.naturalWidth > 0)) continue;   // (not arrived: three skips it too)
+      if (this.props.get(t).__webglTexture !== undefined) continue;
+      need = true; if (!this.texSeen.has(t)) { this.texSeen.add(t); this.texQ.push(t); }
+    }
+    return need;
+  },
   filter(list) {
-    let j = 0;
+    let j = 0; const now = this.now = performance.now();
     for (let i = 0; i < list.length; i++) {
       const it = list[i], m = it.material;
-      if (this.pending.has(m) || this.props.get(m).currentProgram === undefined) { if (!this.pending.has(m)) { this.pending.add(m); this.objs.push(it.object); } this.held++; continue; }
+      if (this.pending.has(m)) { this.held++; continue; }
+      const p = this.props.get(m);
+      if (p.currentProgram === undefined) { this.pending.add(m); this.objs.push(it.object); this.held++; continue; }
+      if (p.__version !== undefined && m.version !== p.__version && now - (this.vAt.get(m) ?? -1e9) > 250) { this.vAt.set(m, now); this.heldV++; if (DEBUG) { const c = (this.vN.get(m) ?? 0) + 1; this.vN.set(m, c); if (c === 20) { console.warn('BR async: material changes version often', m.name); this.often.push(m.name || m.type); } } this.pending.add(m); this.objs.push(it.object); this.held++; continue; }
+      if (!this.texOK.has(m)) { if (this.needsTex(m) && (this.texN.set(m, (this.texN.get(m) ?? 0) + 1), this.texN.get(m) < 90)) { this.held++; continue; } this.texOK.add(m); }   // (90 frames at most: never hidden for good)
       list[j++] = it;
     }
     list.length = j;
   },
+  /** After a frame: uploads held pictures (one at least, then while under 6 ms). */
+  uploads() {
+    if (!this.texQ.length) return;
+    const t0 = performance.now(); let n = 0;
+    while (this.texQ.length && (n === 0 || performance.now() - t0 < 6)) {
+      const t = this.texQ.shift(); this.texSeen.delete(t);
+      try { this.r.initTexture(t); } catch (e) { $scnLogOnce(e); }
+      n++;
+    }
+  },
   /** After a frame: starts the programs of what was held. */
   flush(view) {
+    this.uploads();
     if (!this.objs.length) return;
     const objs = this.objs; this.objs = [];
     const r = this.r, fake = { traverse(cb) { for (const o of objs) cb(o); }, traverseVisible() {} };
     const was = r.getRenderTarget();
     let pr;
-    try { r.setRenderTarget(typeof SCNPost !== 'undefined' ? SCNPost.$sceneTarget(view) : null); pr = r.compileAsync(fake, view.$camera, view.$scene3); }
+    try { r.setRenderTarget(typeof SCNPost !== 'undefined' ? SCNPost.$sceneTarget(view) : null); pr = $scnCompileAsync(r, fake, view.$camera, view.$scene3); }
     catch (e) { $scnLogOnce(e); }
     r.setRenderTarget(was);
     const release = () => { for (const o of objs) { const ms = Array.isArray(o.material) ? o.material : [o.material]; for (const m of ms) this.pending.delete(m); } };
     if (pr) pr.then(release, release); else release();
   },
 };
+
+/** three's compileAsync, except that a material disposed (or re-made) while its program compiles counts as done: three's own
+ *  checker reads `currentProgram.isReady()` of a material whose properties are gone and throws from a timer (uncaught TypeError
+ *  'isReady'), and its promise never settles (prepare's completion handler was lost). */
+function $scnCompileAsync(r, scene, cam, target) {
+  const mats = r.compile(scene, cam, target);
+  return new Promise(resolve => {
+    const check = () => {
+      for (const m of mats) { const p = r.properties.get(m).currentProgram; if (!p || p.isReady()) mats.delete(m); }
+      if (mats.size === 0) { resolve(scene); return; }
+      setTimeout(check, 10);
+    };
+    if (r.extensions.get('KHR_parallel_shader_compile') !== null) check(); else setTimeout(check, 10);
+  });
+}
 
 // MARK: fog as SceneKit draws it: factor = clamp((depth - start) / (end - start))^exponent
 
@@ -5625,7 +5671,7 @@ class SCNView extends UIView {
     this.$scale = 1.75; this.technique = null; this.sceneTime = 0; this.debugOptions = []; this.showsStatistics = false; this.allowsCameraControl = false;
     this.autoenablesDefaultLighting = false; this.isJitteringEnabled = false; this.isTemporalAntialiasingEnabled = false; this.loops = true;
     this.$last = -1; this.$needsDraw = true; this.$sizeDirty = true; this.$stats = null; this.$camKey = '';
-    this.$rest = false; this.$restDrawn = false;      // (web) $rest: set by the game (fitToHeat) when the city is covered or paused: drawn once, then not
+    this.$rest = false; this.$restDrawn = false; this.$restFps = 0;      // (web) $rest: set by the game (fitToHeat) when the city is covered or paused: drawn once, then not (or at $restFps, a page over the city)
     this.$ro = null;
     if (typeof ResizeObserver === 'function') { this.$ro = new ResizeObserver(() => { this.$sizeDirty = true; this.$layout(); }); this.$ro.observe(this.$el); }
     if (this.$canvas) {
@@ -5764,14 +5810,15 @@ class SCNView extends UIView {
     if (!this.$scene || this.$frame.size.width < 1 || this.$frame.size.height < 1) return;
     const continuous = this.isPlaying || this.rendersContinuously;
     if (!continuous && !this.$needsDraw) return;
-    if (continuous && this.$rest && this.$restDrawn) {      // (web) at rest behind a page or paused: nothing drawn; the game's update still runs, 5 times a second
+    const restSlow = continuous && this.$rest && this.$restFps > 0;      // (web) behind a covering page: drawn at a low rate (as the phone kept it at 30), never measured
+    if (continuous && this.$rest && this.$restDrawn && !restSlow) {      // (web) paused or a mini game: nothing drawn; the game's update still runs, 5 times a second
       if (now - this.$last < 200) return;
       this.$last = now; const d = this.delegate; SCNFrame.time = now / 1000;
       try { if (d && typeof d.renderer === 'function') d.renderer(this, { updateAtTime: now / 1000 }); } catch (e) { $scnLogOnce(e); }
       return;
     }
-    if (continuous && this.$last >= 0) { const fps = Math.max(1, Math.min($SCNPerf.fpsCap, this.preferredFramesPerSecond || 60)); if (now - this.$last < 1000 / fps - 4) return; }
-    const gap = this.$last < 0 ? 1000 / 60 : now - this.$last; this.$last = now; this.$needsDraw = false;
+    if (continuous && this.$last >= 0) { const fps = Math.max(1, Math.min($SCNPerf.fpsCap, this.preferredFramesPerSecond || 60, restSlow ? this.$restFps : 60)); if (now - this.$last < 1000 / fps - 4) return; }
+    const gap = this.$last < 0 ? 1000 / 60 : now - this.$last; this.$last = now; this.$needsDraw = false; const t0 = performance.now();
     const dt = Math.min(0.25, gap > 500 ? 1 / 60 : gap / 1000), t = now / 1000;
     SCNFrame.time = t; SCNFrame.dt = dt; SCNFrame.frame++;
     try {
@@ -5781,7 +5828,7 @@ class SCNView extends UIView {
       if (d && typeof d.renderer === 'function') d.renderer(this, { willRenderScene: s, atTime: t });
       this.$draw(cam, t);
       $SCNAsync.flush(this);
-      if (continuous) { $SCNAuto.frame(this, gap); if (!this.$rest && (this.preferredFramesPerSecond || 60) >= 50) $SCNPerf.frame(gap); }
+      if (continuous && !this.$rest) $SCNQuality.frame(this, gap, performance.now() - t0);
       this.$restDrawn = !!this.$rest;
       if (d && typeof d.renderer === 'function') d.renderer(this, { didRenderScene: s, atTime: t });
       $scnRunHooks(SCNFrame.$after, this, t, dt);
@@ -5850,7 +5897,7 @@ class SCNView extends UIView {
     const was = r.getRenderTarget(), into = typeof SCNPost !== 'undefined' ? SCNPost.$sceneTarget(this) : null;
     r.setRenderTarget(into);
     if (sync) { try { r.compile(group, cam, this.$scene3); } catch (e) { $scnLogOnce(e); } r.setRenderTarget(was); $SCNTexQueue.add(r, group); finish(true); return true; }
-    const pr = r.compileAsync(group, cam, this.$scene3);      // (its compile() runs now, under this target; then it waits for the programs)
+    const pr = $scnCompileAsync(r, group, cam, this.$scene3);      // (its compile() runs now, under this target; then it waits for the programs)
     r.setRenderTarget(was);
     $SCNTexQueue.add(r, group);
     pr.then(() => finish(true), e => { $scnLogOnce(e); finish(false); });
@@ -5875,49 +5922,24 @@ class SCNView extends UIView {
   $destroy() { $SCNLoop.delete(this); this.scene = null; this.$ro?.disconnect(); this.$renderer?.dispose(); this.$renderer = null; }
 }
 SCNView.$maxPixelRatio = 1.5;
-/** Automatic quality for slow machines (school Chromebooks), on top of the game's own fitToHeat/keepPace: frames are counted two
- *  seconds at a time while the view draws continuously at 50-60 fps; when more than 30% came late (a gap over 1.5 frames; gaps
- *  over 250 ms - a city being built - are left out) in two counts running, the picture steps down one level and stays there:
- *  0 the iPhone look (SCNPost quality 2) · 1 bloom at half size, no depth of field, MSAA 2 · 2 also 85% of the pixels ·
- *  3 also no post targets and no backdrop blur in the UI · 4 also 70% of the pixels. `?quality=N` starts at level N (0-4);
- *  `?quality=fixed` keeps the level where it starts. */
+/** Picture levels of $SCNAuto (an effector: $SCNQuality decides): 0 the iPhone look (SCNPost quality 2) · 1 bloom at half size,
+ *  no depth of field, MSAA 2 · 2 also 85% of the pixels · 3 also no post targets and no backdrop blur in the UI · 4 also 70% of the pixels. */
 const $SCNAuto = {
-  level: 0, scale: 1, t: 0, n: 0, late: 0, bad: 0, fixed: false, started: false,
-  start() {
-    this.started = true;
-    const q = typeof location !== 'undefined' ? new globalThis.URLSearchParams(location.search).get('quality') : null;
-    if (q === 'fixed') this.fixed = true; else if (q != null && q !== '' && !isNaN(+q)) { this.fixed = true; this.set(Math.max(0, Math.min(4, +q | 0))); }
-  },
+  level: 0, scale: 1,
   set(level) {
     this.level = level;
     if (typeof SCNPost !== 'undefined') SCNPost.$quality = level === 0 ? 2 : level <= 2 ? 1 : 0;
     this.scale = level >= 4 ? 0.7 : level >= 2 ? 0.85 : 1;
     if (typeof SwiftUIKit !== 'undefined') SwiftUIKit.quality = level >= 3 ? 0 : 1;
   },
-  frame(view, gap) {
-    if (!this.started) this.start();
-    if (this.fixed || this.level >= 4) return;
-    const fps = Math.max(1, Math.min(60, view.preferredFramesPerSecond || 60));
-    if (fps < 50 || gap > 250 || (typeof document !== 'undefined' && document.hidden)) return;
-    this.t += gap; this.n++; if (gap > 1.5 * 1000 / fps) this.late++;
-    if (this.t < 2000) return;
-    const late = this.late / Math.max(1, this.n);
-    this.t = 0; this.n = 0; this.late = 0;
-    this.bad = late > 0.3 ? this.bad + 1 : 0;
-    if (this.bad < 2) return;
-    this.bad = 0; this.set(this.level + 1); view.$sizeDirty = true;
-    console.log(`BR auto quality: ${Math.round(late * 100)}% of frames late, down to level ${this.level}`);
-  },
 };
-/** Weak machines (school Chromebooks), told apart at boot and in the first seconds of drawing, start lighter:
- *  tier 0 (fast: the iPhone look) · 1 (weak: reported thermal state fair → the game drops antialiasing and draws a slightly smaller
- *  picture; pixel ratio ≤ 1.25; bloom at half size, no depth of field; shadow maps ≤ 1024) · 2 (very weak: thermal serious → the
- *  game draws 30 fps at a smaller scale; pixel ratio 1; no post targets, so no bloom; no backdrop blur; shadow maps 512).
- *  Boot: the GPU's name (WEBGL_debug_renderer_info: software renderers, Intel HD/UHD, Mali, PowerVR, Adreno ≤ 5xx...), cores
- *  (navigator.hardwareConcurrency) and memory (navigator.deviceMemory). Then while the run draws continuously, a 4 s count of
- *  frame gaps: a median over 24 ms (it cannot hold 60) steps one tier down, at most twice. `?perf=0|1|2` fixes the tier. */
+/** Machine tiers (an effector: $SCNQuality decides): tier 0 (fast: the iPhone look) · 1 (weak: reported thermal state fair → the
+ *  game drops antialiasing and draws a slightly smaller picture; pixel ratio ≤ 1.25; shadow maps ≤ 1024) · 2 (very weak: thermal
+ *  serious → the game draws 30 fps at a smaller scale; pixel ratio 1; shadow maps 512; frame cap 30).
+ *  detect(): the GPU's name (WEBGL_debug_renderer_info: software renderers, Intel HD/UHD, Mali, PowerVR, Adreno ≤ 5xx...), cores
+ *  (navigator.hardwareConcurrency) and memory (navigator.deviceMemory) give the starting tier. */
 const $SCNPerf = {
-  tier: 0, fixed: false, gpu: '', cores: 0, mem: 0, fpsCap: 60, gaps: [], t: 0, steps: 0,
+  tier: 0, gpu: '', cores: 0, mem: 0, fpsCap: 60,
   detect(r) {
     try {
       const gl = r.getContext(), ext = gl.getExtension('WEBGL_debug_renderer_info');
@@ -5937,27 +5959,96 @@ const $SCNPerf = {
       if (this.mem <= 2) score++;
       tier = score >= 3 ? 2 : score >= 1 ? 1 : 0;
     }
-    const q = typeof location !== 'undefined' ? new globalThis.URLSearchParams(location.search).get('perf') : null;
-    if (q != null && q !== '' && !isNaN(+q)) { tier = Math.max(0, Math.min(2, +q | 0)); this.fixed = true; }
-    this.set(tier);
-    console.log(`BR perf tier ${this.tier} (gpu "${g}", ${this.cores} cores, ${this.mem} GB)`);
+    console.log(`BR perf tier ${tier} (gpu "${g}", ${this.cores} cores, ${this.mem} GB)`);
+    $SCNQuality.start(tier);
   },
   set(tier) {
     this.tier = tier;
     SCNView.$maxPixelRatio = [1.5, 1.25, 1][tier];
     $SCNShadowCap.size = [2048, 1024, 512][tier];
     this.fpsCap = tier >= 2 ? 30 : 60;
-    if (!$SCNAuto.fixed || !$SCNAuto.started) { if (!$SCNAuto.started) $SCNAuto.start(); if (!$SCNAuto.fixed) { const lv = [0, 1, 3][tier]; if (lv > $SCNAuto.level) $SCNAuto.set(lv); } }
-    ProcessInfo.$setHeat(tier);
     for (const v of $SCNLoop.views) v.$sizeDirty = true;
   },
-  frame(gap) {
-    if (this.fixed || this.tier >= 2 || this.steps >= 2 || gap > 250) return;
-    this.gaps.push(gap); this.t += gap;
-    if (this.t < 4000) return;
-    const v = this.gaps.sort((a, b) => a - b), med = v[v.length >> 1];
-    this.gaps = []; this.t = 0;
-    if (med > 24) { this.steps++; this.set(this.tier + 1); console.log(`BR perf: median frame ${med.toFixed(1)} ms, down to tier ${this.tier}`); }
+};
+/** ONE quality controller (web): a ladder of levels, each a machine tier ($SCNPerf), a picture level ($SCNAuto) and the game's
+ *  own pace step (Game.fitToHeat reads $SCNQuality.pace; its keepPace no longer decides):
+ *    0 [0,0,0] · 1 [0,1,0] · 2 [1,1,1] · 3 [1,2,1] · 4 [2,3,2] (30 fps) · 5 [2,4,3]
+ *  While the city draws continuously (not at rest, not a door: gaps over 250 ms are left out), frames are counted 2 s at a time.
+ *  Down one level: more than 20% of frames late (gap > 1.5 frames) in two windows running, or more than 45% in one - before the
+ *  run turns into a slideshow. Up one level: 6 quiet windows running (12 s, under 4% late, loop work under 40% of the frame) and
+ *  15 s since the last step down; an up step that fails within 10 s is not tried again this launch. 3 s after any step are ignored.
+ *  The level reached is kept (UserDefaults "webQualityLevel"); the next launch starts one level better (never above the boot guess).
+ *  Settings: UserDefaults "webQuality" = auto (default) | high (level 0, fixed) | balanced (2, fixed) | saver (5, fixed: lowest tier,
+ *  30 fps). Re-read on the 'webQualityChanged' notification. `?perf=0|1|2` fixes levels 0/2/4; `?quality=fixed` keeps the start
+ *  level; `?quality=N` fixes the picture level N (0-4) on top of the tier. */
+const $SCNQuality = {
+  LADDER: [[0, 0, 0], [0, 1, 0], [1, 1, 1], [1, 2, 1], [2, 3, 2], [2, 4, 3]],
+  level: -1, boot: 0, floor: 0, fixed: false, mode: 'auto', pace: 0, urlFixed: false, urlAuto: null, started: false,
+  t: 0, n: 0, late: 0, work: 0, bad: 0, good: 0, quietUntil: 0, downAt: -1e9, upAt: -1e9, upFrom: -1, steps: [],
+  start(bootTier) {
+    this.started = true; this.boot = [0, 2, 4][bootTier];
+    const qs = typeof location !== 'undefined' ? new globalThis.URLSearchParams(location.search) : null;
+    const perf = qs?.get('perf'), q = qs?.get('quality');
+    if (perf != null && perf !== '' && !isNaN(+perf)) { this.urlFixed = true; this.boot = [0, 2, 4][Math.max(0, Math.min(2, +perf | 0))]; }
+    if (q === 'fixed') this.urlFixed = true; else if (q != null && q !== '' && !isNaN(+q)) { this.urlFixed = true; this.urlAuto = Math.max(0, Math.min(4, +q | 0)); }
+    this.readSetting(true);
+    if (!this.$watch && typeof NotificationCenter !== 'undefined') {
+      this.$watch = true;
+      const re = () => this.readSetting(false);
+      NotificationCenter.default.addObserver({ forName: 'webQualityChanged', object: null, queue: null }, re);
+      if (typeof UserDefaults !== 'undefined' && UserDefaults.didChangeNotification) NotificationCenter.default.addObserver({ forName: UserDefaults.didChangeNotification, object: null, queue: null }, re);
+    }
+  },
+  readSetting(first) {
+    let mode = 'auto';
+    try { mode = UserDefaults.standard.string({ forKey: 'webQuality' }) || 'auto'; } catch { }
+    if (!first && mode === this.mode) return;
+    this.mode = mode;
+    if (this.urlFixed) { this.fixed = true; if (first) this.apply(this.boot, 'url'); return; }
+    if (mode === 'high' || mode === 'balanced' || mode === 'saver') { this.fixed = true; this.apply({ high: 0, balanced: 2, saver: 5 }[mode], 'setting ' + mode); return; }
+    this.fixed = false; this.floor = 0;
+    let saved = -1; try { saved = UserDefaults.standard.object({ forKey: 'webQualityLevel' }) != null ? UserDefaults.standard.integer({ forKey: 'webQualityLevel' }) : -1; } catch { }
+    const lv = Math.max(this.boot, Math.min(5, saved - 1));
+    this.apply(first ? lv : Math.max(this.boot, Math.min(this.level, 5)), first ? 'start' : 'setting auto');
+  },
+  apply(level, why) {
+    level = Math.max(0, Math.min(5, level));
+    const [tier, auto, pace] = this.LADDER[level], was = this.level;
+    this.level = level; this.pace = pace;
+    $SCNPerf.set(tier); $SCNAuto.set(this.urlAuto ?? auto);
+    this.t = 0; this.n = 0; this.late = 0; this.work = 0; this.bad = 0; this.good = 0;
+    this.quietUntil = performance.now() + 3000;
+    if (ProcessInfo.$heat !== tier) ProcessInfo.$setHeat(tier);      // (posts the thermal notification: the game's fitToHeat)
+    else NotificationCenter.default.post({ name: ProcessInfo.thermalStateDidChangeNotification, object: null });   // (pace may have changed)
+    for (const v of $SCNLoop.views) v.$sizeDirty = true;
+    if (was !== level) console.log(`BR quality level ${level} [tier ${tier}, picture ${this.urlAuto ?? auto}, pace ${pace}] (${why})`);
+  },
+  /** Every drawn continuous frame not at rest: gap since the last drawn frame, work = ms the loop spent on it. */
+  frame(view, gap, work) {
+    if (this.fixed || !this.started) return;
+    const now = performance.now();
+    const fps = Math.max(1, Math.min($SCNPerf.fpsCap, view.preferredFramesPerSecond || 60));
+    if (fps < 25 || gap > 250 || now < this.quietUntil || (typeof document !== 'undefined' && document.hidden)) return;
+    const budget = 1000 / fps;
+    this.t += gap; this.n++; this.work += work; if (gap > 1.5 * budget) this.late++;
+    if (this.t < 2000) return;
+    const late = this.late / Math.max(1, this.n), w = this.work / Math.max(1, this.n);
+    this.t = 0; this.n = 0; this.late = 0; this.work = 0;
+    this.bad = late > 0.2 ? this.bad + 1 : 0;
+    this.good = late < 0.04 && w < 6.7 ?   // (40% of a 60 fps frame: room to draw the next level up at 60)
+       this.good + 1 : 0;
+    if ((this.bad >= 2 || late > 0.45) && this.level < 5) {
+      if (now - this.upAt < 10000 && this.upFrom >= 0) this.floor = Math.max(this.floor, this.upFrom);      // the level above failed: not again
+      this.downAt = now; this.upFrom = -1;
+      this.apply(this.level + 1, `${Math.round(late * 100)}% of frames late`);
+      try { UserDefaults.standard.set(this.level, { forKey: 'webQualityLevel' }); } catch { }
+      return;
+    }
+    if (this.good >= 6 && this.level > this.floor && now - this.downAt > 15000) {
+      this.upAt = now; this.upFrom = this.level;
+      this.apply(this.level - 1, `headroom: ${Math.round(late * 100)}% late, ${w.toFixed(1)} ms work`);
+      try { UserDefaults.standard.set(this.level, { forKey: 'webQualityLevel' }); } catch { }
+    }
   },
 };
 const $SCNClear = new THREE.Color();
@@ -7745,7 +7836,7 @@ const SwiftUIKit = {
   mount(view, el = document.body, o = {}) {
     $swInstallCSS();
     const root = document.createElement('div');
-    root.className = 'sw-root';
+    root.className = 'sw-root sw-main';      // (sw-main: the safe-area padding and the landscape rules in $swInstallCSS)
     Object.assign(root.style, { position: 'relative', width: 'min(100vw, 430px)', height: o.height ?? '100dvh', margin: '0 auto', display: 'flex', flexDirection: 'column',
       alignItems: 'center', justifyContent: 'center', pointerEvents: 'none' });
     el.appendChild(root);
@@ -7774,7 +7865,17 @@ function $swInstallCSS() {
 .sw-tf::placeholder { color: var(--ph, rgba(235,235,245,0.3)); opacity: 1; }
 .sw-tf { -webkit-user-select: text; user-select: text; }
 @keyframes sw-spin { to { transform: rotate(360deg); } }
-@keyframes sw-pulse { 50% { opacity: 0.35; } }`;
+@keyframes sw-pulse { 50% { opacity: 0.35; } }
+.sw-main { padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); }
+@media (min-width: 700px) and (orientation: landscape) {
+  .sw-spread { width: auto !important; max-width: none !important; align-self: stretch !important; justify-self: stretch !important;
+    margin-left: calc(50% - 50vw + env(safe-area-inset-left, 0px)) !important; margin-right: calc(50% - 50vw + env(safe-area-inset-right, 0px)) !important; }
+}
+@media (hover: hover) and (pointer: fine) {
+  .sw-root [role=button]:not([aria-disabled=true]) { transition: filter 0.12s ease; }
+  .sw-root [role=button]:not([aria-disabled=true]):hover { filter: brightness(1.15) drop-shadow(0 0 6px rgba(255, 170, 80, 0.35)); }
+}
+.sw-root [role=button]:focus-visible { outline: 3px solid rgba(255, 255, 255, 0.9) !important; outline-offset: 3px; border-radius: 14px; }`;
   document.head.appendChild(st);
 }
 
@@ -7839,7 +7940,7 @@ const $SW_MODS = ['font', 'foregroundStyle', 'foregroundColor', 'tint', 'accentC
   'colorMultiply', 'scaleEffect', 'rotationEffect', 'rotation3DEffect', 'blendMode', 'zIndex', 'hidden', 'contentShape', 'compositingGroup', 'drawingGroup', 'clipped', 'clipShape',
   'cornerRadius', 'mask', 'border', 'ignoresSafeArea', 'edgesIgnoringSafeArea', 'fixedSize', 'layoutPriority', 'aspectRatio', 'scaledToFill', 'scaledToFit', 'onTapGesture',
   'onLongPressGesture', 'gesture', 'simultaneousGesture', 'highPriorityGesture', 'tag', 'id', 'transition', 'animation', 'onAppear', 'onDisappear', 'onChange', 'task', 'onReceive',
-  'onOpenURL', 'alert', 'sheet', 'fullScreenCover', 'modifier', 'symbolEffect', 'refreshable', 'contextMenu', 'swipeActions', 'searchable', 'navigationTitle', 'toolbar'];
+  'onOpenURL', 'alert', 'sheet', 'fullScreenCover', 'modifier', 'symbolEffect', 'refreshable', 'contextMenu', 'swipeActions', 'searchable', 'navigationTitle', 'toolbar', 'webSpread'];
 for (const k of $SW_MODS) Object.defineProperty(View.prototype, k, { configurable: true, writable: true, value: function (...a) { return new $Mod(this, k, a); } });
 
 // MARK: Context (environment passed down the render; derived contexts are cached so props stay ===)
@@ -8869,6 +8970,12 @@ const $SW_APPLY = {
     return d;
   },
   edgesIgnoringSafeArea(d, a) { return $SW_APPLY.ignoresSafeArea(d, a); },
+  /** Web-only: in a landscape window (>= 700 px wide) the view spans the whole window instead of the phone-width column (HUD rows, menu corners). */
+  webSpread(d) {
+    if (d.comp) d = $swWrap(d);
+    d.a = Object.assign(d.a ?? {}, { class: ((d.a?.class ?? '') + ' sw-spread').trim() });
+    return d;
+  },
   fixedSize(d, a) {
     const o = a[0], hz = !o || o.horizontal, vt = !o || o.vertical;
     if (d.comp) d = $swWrap(d);
@@ -9473,7 +9580,8 @@ class $Present extends Component {
     an.onfinish = done;
   }
 }
-const $SW_COL = { position: 'absolute', top: 0, bottom: 0, left: '50%', transform: 'translateX(-50%)', width: 'min(100vw, 430px)', display: 'flex', flexDirection: 'column', pointerEvents: 'none' };
+// (centred by margins, not a transform: a transform would make the page's ignoresSafeArea backgrounds (position: fixed) stop at the column)
+const $SW_COL = { position: 'absolute', top: 0, bottom: 0, left: 0, right: 0, marginLeft: 'auto', marginRight: 'auto', width: 'min(100vw, 430px)', display: 'flex', flexDirection: 'column', pointerEvents: 'none' };
 class $Layer extends Component {
   render() {
     const { pr, k, a, ctx, kp, item } = this.props;
@@ -10175,6 +10283,10 @@ const $SF_ICONS = {
   "arrow.uturn.up": "M236,144a68.07,68.07,0,0,1-68,68H80a12,12,0,0,1,0-24h88a44,44,0,0,0,0-88H61l27.52,27.51a12,12,0,0,1-17,17l-48-48a12,12,0,0,1,0-17l48-48a12,12,0,1,1,17,17L61,76H168A68.08,68.08,0,0,1,236,144Z",
   "arrow.uturn.up.circle.fill": "M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm37.66,101.66a8,8,0,0,1-11.32,0L136,107.31V168a8,8,0,0,1-16,0V107.31l-18.34,18.35a8,8,0,0,1-11.32-11.32l32-32a8,8,0,0,1,11.32,0l32,32A8,8,0,0,1,165.66,125.66Z",
   "arrowtriangle.down.fill": "M213.66,101.66l-80,80a8,8,0,0,1-11.32,0l-80-80A8,8,0,0,1,48,88H208a8,8,0,0,1,5.66,13.66Z",
+  "arrow.up.left.and.arrow.down.right": "M220,48V88a12,12,0,0,1-24,0V60H168a12,12,0,0,1,0-24h40A12,12,0,0,1,220,48ZM88,196H60V168a12,12,0,0,0-24,0v40a12,12,0,0,0,12,12H88a12,12,0,0,0,0-24Zm120-40a12,12,0,0,0-12,12v28H168a12,12,0,0,0,0,24h40a12,12,0,0,0,12-12V168A12,12,0,0,0,208,156ZM88,36H48A12,12,0,0,0,36,48V88a12,12,0,0,0,24,0V60H88a12,12,0,0,0,0-24Z",
+  "arrow.down.right.and.arrow.up.left": "M148,96V48a12,12,0,0,1,24,0V84h36a12,12,0,0,1,0,24H160A12,12,0,0,1,148,96ZM96,148H48a12,12,0,0,0,0,24H84v36a12,12,0,0,0,24,0V160A12,12,0,0,0,96,148Zm112,0H160a12,12,0,0,0-12,12v48a12,12,0,0,0,24,0V172h36a12,12,0,0,0,0-24ZM96,36A12,12,0,0,0,84,48V84H48a12,12,0,0,0,0,24H96a12,12,0,0,0,12-12V48A12,12,0,0,0,96,36Z",
+  "keyboard": "M224,44H32A20,20,0,0,0,12,64V192a20,20,0,0,0,20,20H224a20,20,0,0,0,20-20V64A20,20,0,0,0,224,44Zm-4,144H36V68H220ZM52,128a12,12,0,0,1,12-12H192a12,12,0,0,1,0,24H64A12,12,0,0,1,52,128Zm0-36A12,12,0,0,1,64,80H192a12,12,0,0,1,0,24H64A12,12,0,0,1,52,92Zm0,72a12,12,0,0,1,12-12h8a12,12,0,0,1,0,24H64A12,12,0,0,1,52,164Zm108,0a12,12,0,0,1-12,12H108a12,12,0,0,1,0-24h40A12,12,0,0,1,160,164Zm44,0a12,12,0,0,1-12,12h-8a12,12,0,0,1,0-24h8A12,12,0,0,1,204,164Z",
+  "sparkles.tv.fill": "M168,224a8,8,0,0,1-8,8H96a8,8,0,0,1,0-16h64A8,8,0,0,1,168,224ZM232,64V176a24,24,0,0,1-24,24H48a24,24,0,0,1-24-24V64A24,24,0,0,1,48,40H208A24,24,0,0,1,232,64Zm-68,56a8,8,0,0,0-3.41-6.55l-40-28A8,8,0,0,0,108,92v56a8,8,0,0,0,12.59,6.55l40-28A8,8,0,0,0,164,120Z",
   "bag.fill": "M216,64H176a48,48,0,0,0-96,0H40A16,16,0,0,0,24,80V200a16,16,0,0,0,16,16H216a16,16,0,0,0,16-16V80A16,16,0,0,0,216,64ZM96,104a8,8,0,0,1-16,0V88a8,8,0,0,1,16,0Zm32-72a32,32,0,0,1,32,32H96A32,32,0,0,1,128,32Zm48,72a8,8,0,0,1-16,0V88a8,8,0,0,1,16,0Z",
   "banknote.fill": "M168,128a40,40,0,1,1-40-40A40,40,0,0,1,168,128Zm80-64V192a8,8,0,0,1-8,8H16a8,8,0,0,1-8-8V64a8,8,0,0,1,8-8H240A8,8,0,0,1,248,64Zm-16,46.35A56.78,56.78,0,0,1,193.65,72H62.35A56.78,56.78,0,0,1,24,110.35v35.3A56.78,56.78,0,0,1,62.35,184h131.3A56.78,56.78,0,0,1,232,145.65Z",
   "basketball.fill": "M63.6,46.39a103.48,103.48,0,0,1,52-21.65,4,4,0,0,1,4.45,4V120H95.7A103.77,103.77,0,0,0,63.38,52.44,4,4,0,0,1,63.6,46.39ZM46,64.07a103.51,103.51,0,0,0-21.29,51.46,4,4,0,0,0,4,4.47H79.63A87.86,87.86,0,0,0,51.89,63.59,4,4,0,0,0,46,64.07ZM192.4,46.39a103.48,103.48,0,0,0-52-21.65,4,4,0,0,0-4.45,4V120h24.3a103.77,103.77,0,0,1,32.32-67.56A4,4,0,0,0,192.4,46.39Zm38.86,69.14A103.51,103.51,0,0,0,210,64.07a4,4,0,0,0-5.86-.48A87.86,87.86,0,0,0,176.37,120h50.91A4,4,0,0,0,231.26,115.53ZM24.74,140.47A103.51,103.51,0,0,0,46,191.93a4,4,0,0,0,5.86.48A87.86,87.86,0,0,0,79.63,136H28.72A4,4,0,0,0,24.74,140.47ZM210,191.93a103.51,103.51,0,0,0,21.29-51.46,4,4,0,0,0-4-4.47H176.37a87.86,87.86,0,0,0,27.74,56.41A4,4,0,0,0,210,191.93ZM63.6,209.61a103.48,103.48,0,0,0,52,21.65,4,4,0,0,0,4.45-4V136H95.7a103.77,103.77,0,0,1-32.32,67.56A4,4,0,0,0,63.6,209.61ZM160.3,136H136v91.28a4,4,0,0,0,4.45,4,103.48,103.48,0,0,0,52-21.65,4,4,0,0,0,.22-6.05A103.77,103.77,0,0,1,160.3,136Z",
@@ -13665,7 +13777,7 @@ class Game extends NSObject {
     // Lighter from the start: no screen-space ambient occlusion at all, softer cheaper shadows; then as it warms - fair: no
     // antialiasing, a slightly smaller picture; serious: 30 fps, smaller again, no bloom; critical: smaller still.
     // And lighter again when the phone cannot keep the frame rate up, whatever its temperature (`pace`, keepPace).
-    this.lock.lock(); const slow = this.pace; this.lock.unlock();
+    this.lock.lock(); const slow = $SCNQuality.started ? $SCNQuality.pace : this.pace; this.lock.unlock();      // (web: the one quality controller, $SCNQuality, sets the pace step)
     this.camera.screenSpaceAmbientOcclusionIntensity = 0;
     this.sun.shadowSampleCount = hot >= 1 || slow >= 1 ? 2 : 4;
     this.sun.shadowMapSize = CGSize(1024, 1024);
@@ -13681,6 +13793,7 @@ class Game extends NSObject {
     this.lock.lock(); const resting = this.restful; this.lock.unlock();
     v.preferredFramesPerSecond = this.miniOn ? 2 : hot >= 2 || covered || resting ? 30 : 60;
     v.$rest = this.miniOn || covered || (this.paused && this.phase === Phase.playing);      // (web) covered or paused: the last picture stays and nothing is drawn (a school laptop stays cool)
+    v.$restFps = covered && !this.miniOn ? ($SCNPerf.tier >= 2 ? 15 : 20) : 0;      // (web) a page over the city: it keeps moving behind the blur, at a low rate
     this.lock.lock(); this.paceFps = v.preferredFramesPerSecond; this.lock.unlock();
     NSLog("BR heat %d, pace %d: drawing at %.2fx, %d fps", hot, slow, v.contentScaleFactor, v.preferredFramesPerSecond);
   }
@@ -13694,6 +13807,7 @@ class Game extends NSObject {
   })();
   paceT = 0; paceN = 0; paceLate = 0; paceBad = 0; paceFps = 60;      // paceFps: the frame rate asked for (set by fitToHeat on the main thread, read by the renderer)
   keepPace(raw) {
+    if ($SCNQuality.started) return;                                       // (web: $SCNQuality decides every step down and up)
     if (!(this.phase === Phase.playing && !this.paused && this.switchTo == null && this.themeQueue.isEmpty && this.inRealm == null)) { this.paceT = 0; this.paceN = 0; this.paceLate = 0; return; }
     this.lock.lock(); const fps = this.paceFps; this.lock.unlock();
     const due = 1 / max(30, fps);
@@ -34563,10 +34677,12 @@ extend(ThanksPage, class {
 
 /// The way to the two pages (the menu's top right: Corners.swift).
 class AboutLinks extends View {
+  openURL = Environment.openURL;      // (web: the iPhone app row)
   get body() {
     return new VStack({spacing: 10}, () => [
       this.row("person.crop.square.fill", T("THE MAKER"), T("Bruce, and his other apps"), () => { this.about = true; }),
       this.row("heart.text.square.fill", T("SPECIAL THANKS"), T("You, Carlos Garcia and the credits"), () => { this.thanks = true; }),
+      this.row("iphone", T("GET THE IPHONE APP"), T("Bruce Run on the App Store: free"), () => { this.openURL(URL.make({string: $WEB_APP_URL})); }),      // (web)
     ])
     .padding('horizontal', 16)
     .fullScreenCover({isPresented: this.$about}, () => new AboutPage(() => { this.about = false; }).statusBarHidden())      // (a cover does not take the game's hidden status bar with it)
@@ -34742,6 +34858,7 @@ class RootView extends View {
         state.phase === Phase.menu && state.talk && !state.settings && !state.gallery && !state.achievements && !state.daily && !state.leaderboard && !state.miniGames ? new TalkView({game: game, state: state}).transition(AnyTransition.move({edge: 'trailing'}).combined({with: AnyTransition.opacity})) : null,      // the talk with him (Talk.swift)
         (() => {
           if (!(state.phase === Phase.menu && !state.settings && !state.gallery && !state.achievements && !state.daily && !state.leaderboard && !state.miniGames)) return null;
+          if ($web.tour || WebLayer.auto(state)) return null;      // (web: not over the tour)
           const b = state.bubble;
           return b != null ? new SpeechBubble({text: b, at: state.bubbleAt}).transition(AnyTransition.scale({scale: 0.6, anchor: 'bottom'}).combined({with: AnyTransition.opacity})).id(b) : null;
         })(),
@@ -34756,6 +34873,7 @@ class RootView extends View {
         state.countdown !== 0 ? new CountdownView({n: state.countdown}).allowsHitTesting(false) : null,      // 3-2-1 after a pause
       ])
       .id(state.lang) : null,                                               // a new language redraws every screen
+      new WebLayer({game: game, state: state}).zIndex(25),      // (web) the first-visit tour (Web.ui.js)
       new FlashView({trigger: state.flash}),
       new DoorLight({on: state.doorCover}),
       (() => { const fx = state.switchFX; return fx != null ? new SwitchFX({show: fx}).id(fx.start) : null; })(),      // a paired city turning into its other half: over everything
@@ -35054,13 +35172,16 @@ class LogoView extends View {
       withAnimation(Animation.easeOut({duration: 0.9}).delay(0.36), () => { this.wave = true; });
       withAnimation(Animation.easeOut({duration: 0.9}).delay(0.4), () => { this.spread = 7; });
       withAnimation(Animation.easeInOut({duration: 1.1}).delay(0.6), () => { this.sweep = 1; });
-      Timer.scheduledTimer({withTimeInterval: 4.5, repeats: true}, _ => {      // the light keeps passing over it now and then
+      $logoSweep?.invalidate();      // web: one sweep timer at a time (Swift started a new endless one at every appearance)
+      $logoSweep = Timer.scheduledTimer({withTimeInterval: 4.5, repeats: true}, _ => {      // the light keeps passing over it now and then
         this.sweep = -1;
         withAnimation(Animation.easeInOut({duration: 1.1}), () => { this.sweep = 1; });
       });
-    });
+    })
+    .onDisappear(() => { $logoSweep?.invalidate(); $logoSweep = null; });
   }
 }
+let $logoSweep = null;
 State(LogoView, { letters: () => 0, landed: () => false, wave: () => false, sweep: () => -1, spread: () => 20 });
 
 /// The menu over him (tidied in 1.1: "organize the home screen, more clean"). From the bottom up: a bar of the
@@ -35293,11 +35414,11 @@ class HUDView extends View {
             ])
             .allowsHitTesting(false),
             state.switchLeft !== -2 ? new SwitchButton({left: state.switchLeft, to: state.switchTo, auto: state.switchAuto}, () => { game.pressSwitch(); }) : null,      // a paired city: to its other half
-            new Button({label: () => new Image({systemName: "pause.fill"}).font(Font.system({size: 16, weight: 'black'})).foregroundStyle(Color.white).frame({width: 42, height: 42}).background(Color.black.opacity(0.45), {in: new Circle()})}, () => { game.setPaused(true); }),
+            new Button({label: () => new Image({systemName: "pause.fill"}).font(Font.system({size: 16, weight: 'black'})).foregroundStyle(Color.white).frame({width: 44, height: 44}).background(Color.black.opacity(0.45), {in: new Circle()})}, () => { game.setPaused(true); }),
           ])
           .fixedSize(),
         ])
-        .padding('horizontal', 20).padding('top', 6),
+        .padding('horizontal', 20).padding('top', 6).webSpread(),      // (web: score and coins in the window's corners in landscape)
         state.doorIn >= 0 ?                                             // a city door is coming up: where it leads, and how far off it is
           new Text(`🚪 ${state.doorTo}  ·  ${state.doorIn} m`).font(Font.system({size: 14, weight: 'heavy', design: 'rounded'})).foregroundStyle(ink).lineLimit(1)
             .padding('horizontal', 12).padding('vertical', 5).background(gold, {in: new Capsule()}).padding('top', 6)
@@ -35315,7 +35436,7 @@ class HUDView extends View {
         (() => {
           const hint = state.hint;
           return hint != null ?
-            new Text(hint).font(display(26)).foregroundStyle(Color.white).lineLimit(1).minimumScaleFactor(0.5)
+            new Text($webHint(hint)).font(display(26)).foregroundStyle(Color.white).lineLimit(1).minimumScaleFactor(0.5)
               .padding('horizontal', 22).padding('vertical', 12)
               .background(Color.black.opacity(0.55), {in: new Capsule()}).overlay(new Capsule().stroke(accent, {lineWidth: 2.5}))
               .padding('horizontal', 16).padding('top', 34).transition(AnyTransition.scale({scale: 0.6}).combined({with: AnyTransition.opacity})).id(hint).allowsHitTesting(false)
@@ -35681,8 +35802,8 @@ class MenuCorners extends View {
       new Spacer(),
       this.corner("person.crop.circle.fill", () => { this.about = true; }),
     ])
-    .padding('horizontal', 18).padding('top', 4)
-    .sheet({isPresented: this.$about}, () => new AboutMenu$Corners().presentationDetents([PresentationDetent.height(236)]).presentationDragIndicator('visible').presentationBackground(Material.ultraThinMaterial).statusBarHidden());
+    .padding('horizontal', 18).padding('top', 4).webSpread()      // (web: in a landscape window, the window's corners)
+    .sheet({isPresented: this.$about}, () => new AboutMenu$Corners().presentationDetents([PresentationDetent.height(306)]).presentationDragIndicator('visible').presentationBackground(Material.ultraThinMaterial).statusBarHidden());
   }
   corner(icon, act) {
     return new Button({label: () =>
@@ -35726,7 +35847,7 @@ class OptionsPage extends View {
             this.calm.enter(this.shown, 0),
             this.sound.padding('horizontal', 16).enter(this.shown, 0),
             this.language.padding('horizontal', 16).enter(this.shown, 1),
-            this.battery.enter(this.shown, 2),
+            new WebOptions({game: this.game, state: this.state, close: this.close}).enter(this.shown, 2),      // (web) full screen, graphics (its Battery saver is the game's), controls, how to play, the iPhone app
             this.board.enter(this.shown, 3),
             new MovesCard().padding('horizontal', 16).enter(this.shown, 4),            // the moves he has learnt
             this.help.enter(this.shown, 4),
@@ -38583,6 +38704,455 @@ class BoxBadge extends View {
     .padding('horizontal', 8).padding('vertical', 5).background(Color.black.opacity(0.55), {in: new RoundedRectangle({cornerRadius: 10})});
   }
 }
+// Web-only views (Round 6B; no Swift original): the first-visit tour, the web rows of OPTIONS (full screen, graphics, controls,
+// how to play, the iPhone app), and the keyboard shortcuts of a laptop (Esc, Enter/Space, P, M). Drawn in the game's own look
+// (Style.ui.js: glass cards, Press, rounded black italic titles, orange accents).
+
+const $WEB_APP_URL = 'https://apps.apple.com/app/id6827835863';
+
+/// What the web layer shows: the tour (and its page), which OPTIONS card is open. One shared object: views hold it as `web`.
+class WebUI extends ObservableObject {
+  constructor() {
+    super();
+    published(this, { tour: false, page: 0, controls: false, quality: WebUI.readQuality(), full: false, save: false, saveText: '', saveState: {} });      // save*: Save.ui.js
+    if (typeof document !== 'undefined') document.addEventListener('fullscreenchange', () => { this.full = !!document.fullscreenElement; });
+  }
+  static readQuality() { const q = UserDefaults.standard.string({forKey: 'webQuality'}); return ['auto', 'high', 'balanced', 'saver'].includes(q) ? q : 'auto'; }
+  /// A touch screen with no mouse or trackpad (a phone, a tablet): swipes, not keys.
+  static get touch() { try { return matchMedia('(pointer: coarse)').matches && !matchMedia('(any-pointer: fine)').matches; } catch { return false; } }
+  static get tourDone() { return UserDefaults.standard.bool({forKey: 'webTourDone'}); }
+  /// Tests (`-autopilot`, `-noTour YES`) never get the tour on their own.
+  static get noAuto() { const u = UserDefaults.standard; return u.bool({forKey: 'noTour'}) || u.bool({forKey: 'autopilot'}); }
+  static get canFullScreen() { return typeof document !== 'undefined' && !!document.fullscreenEnabled; }
+  static get chromebook() { return typeof navigator !== 'undefined' && /CrOS/.test(navigator.userAgent); }
+  openTour() { this.page = 0; this.tour = true; }
+  /// The tour's NEXT (+1) and BACK (-1); NEXT on the last card ends it.
+  step(d) {
+    Sound.shared.play(SFX.tap);
+    const n = this.page + d;
+    if (n >= WebTour.count) { this.finishTour(); return; }
+    this.page = Math.max(0, n);
+  }
+  finishTour() { UserDefaults.standard.set(true, {forKey: 'webTourDone'}); this.tour = false; this.page = 0; this.changed(); }
+  toggleFullScreen() {
+    try {
+      if (document.fullscreenElement) document.exitFullscreen?.();
+      else document.documentElement.requestFullscreen?.({navigationUI: 'hide'})?.catch?.(() => {});
+    } catch {}
+  }
+  setQuality(q, game) {
+    this.quality = q;
+    UserDefaults.standard.set(q, {forKey: 'webQuality'});
+    NotificationCenter.default.post({name: 'webQualityChanged'});
+    if (game != null && (q === 'saver') !== game.state.batterySaver) game.setBatterySaver(q === 'saver');      // the game's own Battery Saver (30 fps, lighter picture) goes with it
+    else Sound.shared.play(SFX.tap);
+  }
+}
+const $web = new WebUI();
+
+/// Over the root: the tour, on the first visit (after the game's own first-launch guide), or when asked for from OPTIONS.
+class WebLayer extends View {
+  constructor({game, state} = {}) { super(); this.game = game; this.state = state; this.web = $web; }
+  static auto(s) {
+    return !WebUI.tourDone && !WebUI.noAuto && s.phase === Phase.menu && !s.onboarding && !s.namePrompt && !s.welcome && !s.closeUp && !s.options
+      && !s.settings && !s.gallery && !s.achievements && !s.daily && !s.leaderboard && !s.miniGames && !s.talk;
+  }
+  get body() {
+    const show = this.web.tour || WebLayer.auto(this.state), save = this.web.save && !show;
+    return new ZStack(() => [show ? new WebTour({game: this.game, web: this.web}).transition(AnyTransition.opacity) : null,
+      save ? new WebSave({web: this.web}).transition(AnyTransition.opacity) : null])
+      .animation(Animation.easeOut({duration: 0.25}), {value: show || save});
+  }
+}
+
+/// The run's first lessons say SWIPE: on a keyboard (in English) they name the keys instead.
+function $webHint(h) {
+  if (WebUI.touch || Loc.lang !== Lang.en) return h;
+  return h === "SWIPE UP TO JUMP" ? "↑ OR SPACE TO JUMP" : h === "SWIPE DOWN TO SLIDE" ? "↓ OR S TO SLIDE" : h;
+}
+
+/// A key cap.
+function $webKey(k) {
+  return new Text(k).font(Font.system({size: 13, weight: 'heavy', design: 'rounded'})).foregroundStyle(Color.white).lineLimit(1)
+    .padding('horizontal', 7).frame({minWidth: 30}).frame({height: 28})
+    .background(Color.white.opacity(0.14), {in: new RoundedRectangle({cornerRadius: 7})})
+    .overlay(new RoundedRectangle({cornerRadius: 7}).stroke(Color.white.opacity(0.28), {lineWidth: 1})).fixedSize();
+}
+/// One line of controls: the keys (or the gesture) on the left, what they do on the right.
+function $webControl(keys, what) {
+  return new HStack({spacing: 5}, () => [
+    ...keys.map(k => k.startsWith('·') ? new Text(k.slice(1)).font(Font.system({size: 12, weight: 'bold', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.55)).fixedSize() : $webKey(k)),
+    new Spacer({minLength: 10}),
+    new Text(what).font(Font.system({size: 14, weight: 'heavy', design: 'rounded'})).foregroundStyle(Color.white).multilineTextAlignment('trailing'),
+  ]);
+}
+/// The keyboard (and mouse) controls, or the touch ones.
+function $webControls(touch) {
+  if (touch) return new VStack({alignment: 'leading', spacing: 9}, () => [
+    $webControl(["👈 👉"], T("Swipe left or right: change lane")),
+    $webControl(["👆"], T("Swipe up or tap: jump")),
+    $webControl(["👇"], T("Swipe down: slide")),
+    $webControl(["⏸"], T("The pause button, top right")),
+  ]);
+  return new VStack({alignment: 'leading', spacing: 9}, () => [
+    $webControl(["←", "→", "·or", "A", "D"], T("Change lane")),
+    $webControl(["↑", "W", "·or", "Space"], T("Jump")),
+    $webControl(["↓", "S"], T("Slide")),
+    $webControl(["Enter"], T("Run / the main button")),
+    $webControl(["P", "·or", "Esc"], T("Pause, back, close")),
+    $webControl(["M"], T("Sound on or off")),
+  ]);
+}
+function $webLine(icon, text) {
+  return new HStack({alignment: 'top', spacing: 10}, () => [
+    new Text(icon).font(Font.system({size: 18})).frame({width: 26}),
+    new Text(text).font(Font.system({size: 14, weight: 'semibold', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.9)).fixedSize({horizontal: false, vertical: true}),
+    new Spacer({minLength: 0}),
+  ]);
+}
+function $webPill(title, primary, act) {
+  return new Button({label: () =>
+    new Text(title).font(primary ? display(20) : Font.system({size: 15, weight: 'black', design: 'rounded'})).foregroundStyle(primary ? ink : Color.white).lineLimit(1).minimumScaleFactor(0.6)
+      .padding('horizontal', 18).frame({maxWidth: Infinity}).frame({height: primary ? 52 : 44})
+      .background(primary ? new AnyShapeStyle(new LinearGradient({colors: [gold, accent], startPoint: 'top', endPoint: 'bottom'})) : new AnyShapeStyle(Material.ultraThinMaterial), {in: new Capsule()})
+      .overlay(new Capsule().stroke(primary ? Color.white.opacity(0.55) : gold.opacity(0.4), {lineWidth: primary ? 2 : 1.5}))
+  }, act).buttonStyle(new Press());
+}
+
+/// The first-visit guide: how to move, the menu, playing well on a Chromebook, the iPhone app. Skippable; Esc skips, Enter/Space go on.
+class WebTour extends View {
+  openURL = Environment.openURL;
+  constructor({game, web} = {}) { super(); this.game = game; this.web = web; }
+  static get count() { return 4; }
+  get body() {
+    const p = this.web.page, last = p === WebTour.count - 1;
+    return new ZStack(() => [
+      Color.black.opacity(0.6).ignoresSafeArea().onTapGesture(() => {}),
+      new VStack({spacing: 14}, () => [
+        new HStack(() => [
+          new HStack({spacing: 6}, () => range(0, WebTour.count).map(i =>
+            new Capsule().fill(i === p ? new AnyShapeStyle(new LinearGradient({colors: [gold, accent], startPoint: 'leading', endPoint: 'trailing'})) : new AnyShapeStyle(Color.white.opacity(0.25))).frame({width: i === p ? 26 : 8, height: 8}))),
+          new Spacer(),
+          !last ? new Button({label: () => new Text(T("SKIP")).font(Font.system({size: 13, weight: 'black', design: 'rounded'})).tracking(2).foregroundStyle(Color.white.opacity(0.8))
+            .padding('horizontal', 14).frame({height: 44}).contentShape(new Rectangle())}, () => { Sound.shared.play(SFX.tap); this.web.finishTour(); }).buttonStyle(new Press()) : null,
+        ]),
+        new VStack({alignment: 'leading', spacing: 14}, () => this.page(p))
+          .padding(20).frame({maxWidth: Infinity, alignment: 'leading'})
+          .background(Color.black.opacity(0.35), {in: new RoundedRectangle({cornerRadius: 26})})
+          .background(Material.ultraThinMaterial, {in: new RoundedRectangle({cornerRadius: 26})})
+          .overlay(new RoundedRectangle({cornerRadius: 26}).stroke(new LinearGradient({colors: [gold.opacity(0.55), Color.white.opacity(0.06)], startPoint: 'top', endPoint: 'bottom'}), {lineWidth: 1.5}))
+          .id(p).transition(AnyTransition.opacity),
+        new HStack({spacing: 10}, () => [
+          p > 0 ? $webPill(T("BACK"), false, () => { this.go(-1); }).frame({width: 110}) : null,
+          $webPill(last ? T("LET'S RUN!") : T("NEXT"), true, () => { this.go(1); }),
+        ]),
+      ])
+      .padding('horizontal', 20).frame({maxWidth: 440}),
+    ])
+    .animation(Animation.easeOut({duration: 0.2}), {value: p});
+  }
+  go(d) { this.web.step(d); }
+  title(t, sub) {
+    return new VStack({alignment: 'leading', spacing: 4}, () => [
+      new Text(t).font(display(30)).foregroundStyle(accent).lineLimit(1).minimumScaleFactor(0.6),
+      sub != null ? new Text(sub).font(Font.system({size: 14, weight: 'bold', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.75)).fixedSize({horizontal: false, vertical: true}) : null,
+    ]);
+  }
+  page(p) {
+    const touch = WebUI.touch;
+    switch (p) {
+      case 0: return [
+        this.title(T("HOW TO MOVE"), touch ? T("Bruce runs by himself. You swipe.") : T("Bruce runs by himself. You steer with the keys.")),
+        $webControls(touch),
+      ];
+      case 1: return [
+        this.title(T("THE MENU"), T("Everything around Bruce before a run.")),
+        $webLine("🏃", T("TAP TO RUN (or Enter) starts a run. Coins you pick up buy everything else.")),
+        $webLine("🛍️", T("SHOP: new cities and worlds, outfits, upgrades and photo boxes.")),
+        $webLine("🖼️", T("PHOTOS: his gallery. RANKS: your best runs.")),
+        $webLine("🎮", T("FAST MODE and MINI GAMES open after a few runs.")),
+        $webLine("⚙️", T("Top left: OPTIONS (sound, language, graphics, full screen). Top right: about the maker.")),
+      ];
+      case 2: return [
+        this.title(touch ? T("PLAY IT SMOOTH") : T("BEST ON A CHROMEBOOK"), T("The game is 3D: give it room to run.")),
+        touch ? null : $webLine("🔌", T("Plug in the charger: on battery a Chromebook slows itself down.")),
+        touch ? $webLine("📱", T("Hold the phone upright and close other tabs.")) : $webLine("⛶", WebUI.chromebook ? T("Play in full screen (the full-screen key, or F11 on a keyboard), and close other tabs.") : T("Play in full screen (F11, or the button below), and close other tabs.")),
+        $webLine("🔋", T("Hot or choppy? OPTIONS → Graphics → Battery saver.")),
+        touch ? null : $webLine("🌐", T("Keep Chrome up to date, with “Use graphics acceleration” on (Settings → System).")),
+        new HStack({spacing: 10}, () => [
+          WebUI.canFullScreen ? $webPill(this.web.full ? T("EXIT FULL SCREEN") : T("FULL SCREEN"), false, () => { Sound.shared.play(SFX.tap); this.web.toggleFullScreen(); }) : null,
+          $webPill(this.web.quality === 'saver' ? T("BATTERY SAVER ✓") : T("BATTERY SAVER"), false, () => { this.web.setQuality(this.web.quality === 'saver' ? 'auto' : 'saver', this.game); }),
+        ]).padding('top', 2),
+      ];
+      default: return [
+        this.title(T("ON YOUR IPHONE"), T("Bruce Run is an iPhone app first: the smoothest way to play, with haptics too.")),
+        $webLine("📲", T("Free on the App Store.")),
+        $webLine("💾", T("Your runs and coins here stay in this browser.")),
+        $webPill(T("GET THE IPHONE APP"), false, () => { Sound.shared.play(SFX.tap); this.openURL(URL.make({string: $WEB_APP_URL})); }),
+      ];
+    }
+  }
+}
+
+/// The web's own rows in OPTIONS: full screen, graphics, the controls, the tour again, the iPhone app.
+class WebOptions extends View {
+  openURL = Environment.openURL;
+  constructor({game, state, close} = {}) { super(); this.game = game; this.state = state; this.close = close; this.web = $web; }
+  get body() {
+    const web = this.web;
+    return new VStack({alignment: 'leading', spacing: 16}, () => [
+      WebUI.canFullScreen ? this.row(web.full ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right", T("FULL SCREEN"),
+        WebUI.chromebook ? T("Fills the screen. The full-screen key (or F11) does it too.") : T("Fills the screen. F11 does it too; Esc leaves."), this.toggle(web.full),
+        () => { Sound.shared.play(SFX.tap); web.toggleFullScreen(); }) : null,
+      this.graphics,
+      this.row("keyboard", T("CONTROLS"), WebUI.touch ? T("Swipes, taps, the pause button") : T("The keys, the mouse and the trackpad"),
+        new Image({systemName: web.controls ? "chevron.up" : "chevron.down"}).font(Font.system({size: 14, weight: 'black'})).foregroundStyle(Color.white.opacity(0.6)),
+        () => { Sound.shared.play(SFX.tap); web.controls = !web.controls; }),
+      web.controls ? new GlassCard(() => [$webControls(WebUI.touch)]).transition(AnyTransition.opacity) : null,
+      this.row("questionmark.circle.fill", T("HOW TO PLAY"), T("The short guide from the first visit"),
+        new Image({systemName: "chevron.right"}).font(Font.system({size: 14, weight: 'black'})).foregroundStyle(Color.white.opacity(0.6)),
+        () => { this.close(); DispatchQueue.main.asyncAfter(0.35, () => { web.openTour(); }); }),
+      this.row("square.and.arrow.up.fill", T("SAVE & MOVE PROGRESS"), T("Saved in this browser. A save code takes it to another computer."),
+        new Image({systemName: "chevron.right"}).font(Font.system({size: 14, weight: 'black'})).foregroundStyle(Color.white.opacity(0.6)),
+        () => { Sound.shared.play(SFX.tap); this.close(); DispatchQueue.main.asyncAfter(0.35, () => { web.openSave(); }); }),
+      this.row("iphone", T("GET THE IPHONE APP"), T("Bruce Run on the App Store: free"),
+        new Image({systemName: "arrow.up.right.square"}).font(Font.system({size: 16, weight: 'bold'})).foregroundStyle(Color.white.opacity(0.6)),
+        () => { Sound.shared.play(SFX.tap); this.openURL(URL.make({string: $WEB_APP_URL})); }),
+    ])
+    .padding('horizontal', 16)
+    .animation(Animation.easeOut({duration: 0.2}), {value: web.controls});
+  }
+  get graphics() {
+    const web = this.web, opts = [['auto', T("Auto")], ['high', T("High")], ['balanced', T("Balanced")], ['saver', T("Battery saver")]];
+    return new GlassCard(() => [
+      new SectionTitle({icon: "sparkles.tv.fill", title: T("GRAPHICS")}),
+      new HStack({spacing: 8}, () => opts.map(([k, name]) => {
+        const on = web.quality === k;
+        return new Button({label: () =>
+          new Text(name).font(Font.system({size: 12, weight: 'heavy', design: 'rounded'})).lineLimit(1).minimumScaleFactor(0.6)
+            .foregroundStyle(on ? ink : Color.white).padding('horizontal', 4).frame({maxWidth: Infinity}).frame({height: 44})
+            .background(on ? new AnyShapeStyle(new LinearGradient({colors: [gold, accent], startPoint: 'top', endPoint: 'bottom'})) : new AnyShapeStyle(Color.white.opacity(0.08)), {in: new RoundedRectangle({cornerRadius: 14})})
+        }, () => { web.setQuality(k, this.game); }).buttonStyle(new Press());
+      })),
+      new Text(web.quality === 'auto' ? T("Picks the best picture your computer keeps smooth.") : web.quality === 'high' ? T("The full iPhone picture. Needs a fast computer.")
+        : web.quality === 'balanced' ? T("A lighter picture that stays smooth.") : T("30 fps and the lightest picture: cooler and longer on battery."))
+        .font(Font.system({size: 11, weight: 'semibold', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.65)).fixedSize({horizontal: false, vertical: true}),
+    ]);
+  }
+  row(icon, title, line, trailing, act) {
+    return new Button({label: () =>
+      new HStack({spacing: 12}, () => [
+        new Image({systemName: icon}).font(Font.system({size: 20, weight: 'bold'})).foregroundStyle(gold).frame({width: 34}),
+        new VStack({alignment: 'leading', spacing: 2}, () => [
+          new Text(title).font(Font.system({size: 13, weight: 'black', design: 'rounded'})).tracking(2).foregroundStyle(Color.white),
+          new Text(line).font(Font.system({size: 11, weight: 'semibold', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.65)).fixedSize({horizontal: false, vertical: true}),
+        ]),
+        new Spacer({minLength: 0}),
+        trailing,
+      ])
+      .padding(14)
+      .background(Color.white.opacity(0.06), {in: new RoundedRectangle({cornerRadius: 22})})
+      .overlay(new RoundedRectangle({cornerRadius: 22}).stroke(Color.white.opacity(0.14), {lineWidth: 1}))
+    }, act).buttonStyle(new Press());
+  }
+  toggle(on) {
+    return new Capsule().fill(on ? new Color({red: 0.3, green: 0.85, blue: 0.45}) : Color.white.opacity(0.2)).frame({width: 50, height: 30})
+      .overlay({alignment: on ? 'trailing' : 'leading'}, () => new Circle().fill(Color.white).frame({width: 24, height: 24}).padding(3).shadow({radius: 2}));
+  }
+}
+// Web-only (Round 7A; no Swift original): progress kept for good in this browser, and a save code that moves it to another computer
+// with no server. UserDefaults keeps every key in localStorage as `br.<key>` (20-foundation.js `$store`); the code is those keys as
+// JSON → deflate-raw → base64url, as `BRUCE1-<check>-<payload>`. Launch arguments, per-device keys and big blobs are never in a code.
+
+const $Save = {
+  PREFIX: 'BRUCE1-',
+  /** Kept per computer, never moved: the picture quality that suits this machine, the first-visit tour. */
+  DEVICE: new Set(['webQuality', 'webQualityLevel', 'webTourDone']),
+  /** A value bigger than this (its JSON) stays out of a code (pictures, blobs), and the summary names it. */
+  BIG: 24 * 1024,
+  /** Internal keys that are moved anyway (the app icon he picked). */
+  MOVE_INTERNAL: new Set(['$alternateIcon']),
+
+  /** Whether a key belongs in a save code (key without the `br.` prefix). Exported for tests. */
+  wanted(key, args) {
+    if ($Save.DEVICE.has(key)) return false;
+    if (key.startsWith('$')) return $Save.MOVE_INTERNAL.has(key);
+    if (/^(debug|dump|test)/i.test(key)) return false;
+    if (args && args.has(key)) return false;                 // a launch argument (?autopilot=YES ...): never saved, even if the game wrote it back
+    return true;
+  },
+  /** {keys: {key: value}, left: [keys left out as too big]} from what is stored now (raw: launch arguments never win here). */
+  collect() {
+    const args = UserDefaults.standard.$args, keys = {}, left = [];
+    for (const full of $store.keys('br.').sort()) {
+      const key = full.slice(3);
+      if (!$Save.wanted(key, args)) continue;
+      const raw = $store.get(full); if (raw == null) continue;
+      if (raw.length > $Save.BIG) { left.push(key); continue; }
+      try { keys[key] = JSON.parse(raw); } catch { keys[key] = raw; }    // ($alternateIcon is a plain string, not JSON)
+    }
+    return { keys, left };
+  },
+  /** FNV-1a 32 of a string → 6 base-36 characters. */
+  check(s) { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; } return h.toString(36).padStart(7, '0').slice(-6); },
+  b64url(bytes) { return $b64encode(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); },
+  unb64url(s) { s = s.replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '='; return $b64decode(s); },
+  async pipe(bytes, stream) { return new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(stream)).arrayBuffer()); },
+  /** The save code of what is stored now: {code, left, count}. Payload "z…" = deflate-raw, "j…" = plain (no CompressionStream). */
+  async make() {
+    const { keys, left } = $Save.collect();
+    const json = JSON.stringify({ v: 1, at: Date.now(), app: Bundle.main.infoDictionary?.get?.('CFBundleShortVersionString') ?? null, keys, left });
+    let payload;
+    if (typeof CompressionStream === 'function') payload = 'z' + $Save.b64url(await $Save.pipe($utf8enc.encode(json), new CompressionStream('deflate-raw')));
+    else payload = 'j' + $Save.b64url($utf8enc.encode(json));
+    return { code: $Save.PREFIX + $Save.check(payload) + '-' + payload, left, count: Object.keys(keys).length };
+  },
+  /** Reads a code (spaces and line breaks ignored) → {ok: true, data} or {ok: false, why}. */
+  async read(text) {
+    const s = String(text ?? '').replace(/\s+/g, '');
+    const at = s.indexOf($Save.PREFIX); if (at < 0) return { ok: false, why: T("That is not a Bruce Run save code (it starts with BRUCE1-).") };
+    const rest = s.slice(at + $Save.PREFIX.length), dash = rest.indexOf('-');
+    if (dash < 0) return { ok: false, why: T("The code is cut short. Copy all of it.") };
+    const check = rest.slice(0, dash), payload = rest.slice(dash + 1);
+    if ($Save.check(payload) !== check) return { ok: false, why: T("The code is cut short or changed. Copy all of it.") };
+    try {
+      const bytes = $Save.unb64url(payload.slice(1));
+      const raw = payload[0] === 'z' ? await $Save.pipe(bytes, new DecompressionStream('deflate-raw')) : bytes;
+      const data = JSON.parse($utf8dec.decode(raw));
+      if (data?.v !== 1 || typeof data.keys !== 'object') throw new Error('shape');
+      return { ok: true, data };
+    } catch { return { ok: false, why: T("The code could not be read. Copy all of it.") }; }
+  },
+  /** What a code (or this computer) holds, for people: coins, best run in metres (as the menu's BEST), outfits, cities, runs. */
+  summary(keys) {
+    const n = k => typeof keys[k] === 'number' ? keys[k] : 0, len = k => Array.isArray(keys[k]) ? keys[k].length : 0;
+    return { coins: keys.coinsUnlimited === true ? Infinity : n('coins'), best: Math.round(n('rec.bestRun')), outfits: len('ownedOutfits'), cities: len('ownedCities'), runs: Math.max(n('runs'), n('rec.runs')), name: typeof keys.playerName === 'string' ? keys.playerName : null };
+  },
+  /** Replaces this computer's progress with the code's, then starts the game again. */
+  apply(data) {
+    for (const full of $store.keys('br.')) { const key = full.slice(3); if ($Save.wanted(key, null) && !(data.left ?? []).includes(key)) $store.remove(full); }
+    for (const [key, v] of Object.entries(data.keys)) {
+      if (!$Save.wanted(key, null)) continue;
+      $store.set('br.' + key, key.startsWith('$') && typeof v === 'string' ? v : JSON.stringify(v));
+    }
+    $store.set = () => {}; $store.remove = () => {};          // nothing the running game writes before the reload can undo it
+    setTimeout(() => location.reload(), 150);
+  },
+  copy(text) {
+    try { if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(text).then(() => true, () => false); } catch {}
+    return Promise.resolve(false);
+  },
+  download(text) {
+    const a = document.createElement('a'), href = globalThis.URL.createObjectURL(new Blob([text + '\n'], { type: 'text/plain' }));
+    a.href = href; a.download = 'bruce-run-save.txt'; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => globalThis.URL.revokeObjectURL(href), 4000);
+  },
+  pickFile(then) {
+    const inp = document.createElement('input'); inp.type = 'file'; inp.accept = '.txt,text/plain';
+    inp.onchange = async () => { const f = inp.files?.[0]; if (f) then(f.size > 2e6 ? '' : await f.text()); };
+    inp.click();
+  },
+  /** At boot: ask the browser to keep this site's storage for good, and say once when this window cannot keep progress at all. */
+  boot() {
+    try { navigator.storage?.persist?.().then(ok => { $Save.persisted = ok; }, () => {}); } catch {}
+    if ($store.$persistent) return;
+    try { if (sessionStorage.getItem('br.noteShown')) return; sessionStorage.setItem('br.noteShown', '1'); } catch {}
+    const n = document.createElement('div'); n.className = 'br-note'; n.setAttribute('role', 'status');
+    n.textContent = 'This window can’t keep your progress (private browsing, or the browser’s storage is off). Play in a normal window to keep your coins and unlocks.';
+    n.onclick = () => n.remove(); document.body.appendChild(n); setTimeout(() => n.remove(), 9000);
+  },
+  persisted: null,
+};
+
+function $fmtCoins(c) { return c === Infinity ? '∞' : c.toLocaleString('en-US'); }
+
+/// OPTIONS → SAVE & MOVE PROGRESS: copy or download a save code, or load one from another computer.
+class WebSave extends View {
+  constructor({web} = {}) { super(); this.web = web; }
+  get body() {
+    const w = this.web, st = w.saveState;
+    return new ZStack(() => [
+      Color.black.opacity(0.6).ignoresSafeArea().onTapGesture(() => {}),
+      new VStack({spacing: 14}, () => [
+        new HStack(() => [
+          new Text(T("SAVE & MOVE")).font(display(30)).foregroundStyle(accent).lineLimit(1).minimumScaleFactor(0.6),
+          new Spacer(),
+          new Button({label: () => new Image({systemName: "xmark"}).font(Font.system({size: 16, weight: 'black'})).foregroundStyle(Color.white.opacity(0.8)).frame({width: 44, height: 44}).contentShape(new Rectangle())},
+            () => { Sound.shared.play(SFX.tap); w.closeSave(); }).buttonStyle(new Press()),
+        ]),
+        new VStack({alignment: 'leading', spacing: 12}, () => st.confirm ? this.confirm(st) : this.main(st))
+          .padding(20).frame({maxWidth: Infinity, alignment: 'leading'})
+          .background(Color.black.opacity(0.35), {in: new RoundedRectangle({cornerRadius: 26})})
+          .background(Material.ultraThinMaterial, {in: new RoundedRectangle({cornerRadius: 26})})
+          .overlay(new RoundedRectangle({cornerRadius: 26}).stroke(new LinearGradient({colors: [gold.opacity(0.55), Color.white.opacity(0.06)], startPoint: 'top', endPoint: 'bottom'}), {lineWidth: 1.5})),
+      ])
+      .padding('horizontal', 20).frame({maxWidth: 440}),
+    ]);
+  }
+  small(s, op = 0.75) { return new Text(s).font(Font.system({size: 12, weight: 'semibold', design: 'rounded'})).foregroundStyle(Color.white.opacity(op)).fixedSize({horizontal: false, vertical: true}); }
+  main(st) {
+    const w = this.web, here = $Save.summary($Save.collect().keys);
+    return [
+      $webLine("💾", $store.$persistent ? T("Your progress is saved in this browser by itself. To play on another computer, take a save code with you.")
+        : T("This window can't keep progress (private browsing). Copy a save code before you close it.")),
+      this.small(`${T("Here")}: ${$fmtCoins(here.coins)} ${T("coins")} · ${T("best")} ${here.best} m · ${here.outfits} ${T("outfits")} · ${here.runs} ${T("runs")}`, 0.6),
+      new HStack({spacing: 10}, () => [
+        $webPill(T("COPY SAVE CODE"), true, () => { w.copyCode(); }),
+      ]),
+      $webPill(T("DOWNLOAD SAVE FILE"), false, () => { w.downloadCode(); }),
+      st.made ? this.small(st.made, 0.8) : null,
+      new Rectangle().fill(Color.white.opacity(0.12)).frame({height: 1}),
+      new Text(T("LOAD A SAVE")).font(Font.system({size: 13, weight: 'black', design: 'rounded'})).tracking(2).foregroundStyle(Color.white),
+      new TextField("", {text: Binding.to(w, 'saveText'), prompt: new Text(T("Paste a code (BRUCE1-…)")).foregroundStyle(Color.white.opacity(0.4))})
+        .font(Font.system({size: 14, weight: 'bold', design: 'monospaced'})).foregroundStyle(Color.white)
+        .padding('horizontal', 14).frame({height: 44})
+        .background(Color.white.opacity(0.08), {in: new RoundedRectangle({cornerRadius: 14})})
+        .overlay(new RoundedRectangle({cornerRadius: 14}).stroke(Color.white.opacity(0.2), {lineWidth: 1})),
+      new HStack({spacing: 10}, () => [
+        $webPill(T("LOAD CODE"), false, () => { w.checkCode(w.saveText); }),
+        $webPill(T("OPEN FILE"), false, () => { Sound.shared.play(SFX.tap); $Save.pickFile(t => { w.saveText = t.trim(); w.checkCode(t); }); }),
+      ]),
+      st.error ? this.small(st.error, 0.95).foregroundStyle(new Color({red: 1, green: 0.55, blue: 0.5})) : null,
+    ];
+  }
+  confirm(st) {
+    const w = this.web, s = $Save.summary(st.confirm.keys), when = st.confirm.at ? new Date(st.confirm.at).toLocaleDateString() : null;
+    return [
+      new Text(T("Replace this computer's progress?")).font(Font.system({size: 18, weight: 'black', design: 'rounded'})).foregroundStyle(Color.white).fixedSize({horizontal: false, vertical: true}),
+      $webLine("🪙", `${$fmtCoins(s.coins)} ${T("coins")} · ${T("best")} ${s.best} m`),
+      $webLine("👕", `${s.outfits} ${T("outfits")} · ${s.cities} ${T("cities")} · ${s.runs} ${T("runs")}`),
+      s.name || when ? this.small([s.name, when ? `${T("saved")} ${when}` : null].filter(x => x).join(' · ')) : null,
+      (st.confirm.left ?? []).length ? this.small(`${T("Not in the code (too big)")}: ${st.confirm.left.join(', ')}`, 0.6) : null,
+      this.small(T("What this computer has now is replaced, not added to."), 0.6),
+      new HStack({spacing: 10}, () => [
+        $webPill(T("CANCEL"), false, () => { Sound.shared.play(SFX.tap); w.saveState = {}; }).frame({width: 120}),
+        $webPill(T("REPLACE"), true, () => { Sound.shared.play(SFX.tap); $Save.apply(st.confirm); }),
+      ]),
+    ];
+  }
+}
+
+/// The save sheet's actions on the shared web state (WebUI in Web.ui.js holds `save`, `saveText`, `saveState`).
+extend(WebUI, class {
+  openSave() { this.saveText = ''; this.saveState = {}; this.save = true; }
+  closeSave() { this.save = false; this.saveState = {}; }
+  async copyCode() {
+    Sound.shared.play(SFX.tap);
+    const r = await $Save.make(), ok = await $Save.copy(r.code);
+    if (!ok) this.saveText = r.code;                 // no clipboard: the code goes into the box, to copy by hand
+    this.saveState = { made: (ok ? T("Copied") : T("Your browser blocked copying: the code is in the box below, copy it from there")) + ` · ${r.code.length} ${T("characters")}` + (r.left.length ? ` · ${T("left out (too big)")}: ${r.left.join(', ')}` : '') + '. ' + T("Paste it in OPTIONS → SAVE & MOVE on the other computer.") };
+  }
+  async downloadCode() {
+    Sound.shared.play(SFX.tap);
+    const r = await $Save.make(); $Save.download(r.code);
+    this.saveState = { made: `bruce-run-save.txt · ${r.code.length} ${T("characters")}` + (r.left.length ? ` · ${T("left out (too big)")}: ${r.left.join(', ')}` : '') };
+  }
+  async checkCode(text) {
+    if (!$store.$persistent) { this.saveState = { error: T("This window can't keep progress (private browsing): open the game in a normal window to load a save.") }; return; }
+    const r = await $Save.read(text);
+    this.saveState = r.ok ? { confirm: r.data } : { error: r.why };
+  }
+});
 // ShareCard.swift (SwiftUI views, lines 37-98) → JS (Bruce Run web port)
 
 /// His photo in a gold ring.
@@ -39934,6 +40504,30 @@ Object.assign(Sound.prototype, {
     });
   },
 });
+// (web) the service worker (src/static/sw.js): a second visit starts from the cache. Only on https or localhost; `?sw=0` skips it
+// (and takes an installed one away). A failure here changes nothing: the game loads from the network as before.
+(() => {
+  try {
+    const nav = globalThis.navigator, loc = globalThis.location;
+    if (!nav || !('serviceWorker' in nav) || !loc) return;
+    const local = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(loc.hostname);
+    if (loc.protocol !== 'https:' && !local) return;
+    if (new globalThis.URLSearchParams(loc.search).get('sw') === '0') { nav.serviceWorker.getRegistrations().then(rs => rs.forEach(r => r.unregister())).catch(() => {}); return; }
+    const go = () => nav.serviceWorker.register('./sw.js').catch(e => console.log('BR sw: not registered', e?.message ?? e));
+    if (document.readyState === 'complete') setTimeout(go, 3000); else globalThis.addEventListener('load', () => setTimeout(go, 3000), { once: true });   // (after the first screen: never competes with boot)
+  } catch (e) { }
+})();
+// (web) The "soon" asset group (gallery photos p07-p30: assets/manifest.json, tools/assets/assets.py BOOT_PHOTOS) is not needed
+// for the first screen, so it is left out of the boot download and fetched quietly once the game has started. Photos asked for
+// before it arrives load on demand as before (UIImage.$onChange refreshes their textures).
+(() => {
+  let tries = 0;
+  const go = () => {
+    if (!globalThis.BRUCE_READY) { if (++tries < 600) setTimeout(go, 500); return; }
+    setTimeout(() => { try { Assets.preloadGroup('soon').catch?.(() => {}); } catch (e) { } }, 2500);
+  };
+  setTimeout(go, 500);
+})();
 // Web boot (Bruce Run web port): runs after every compat, game and view file has been declared (this file is last in the bundle).
 // 1. checks WebGL 2; 2. loads the asset manifest and the fonts; 3. preloads the boot group (his face and body model, the first
 // photos: see docs/ASSETS.md); 4. waits for the first click or key, which browsers require before they allow sound;
@@ -39958,6 +40552,7 @@ const $Boot = {
       const go = e => {
         if (e.type === 'keydown' && (e.metaKey || e.ctrlKey || e.altKey)) return;
         if (e.type === 'keydown') e.preventDefault();
+        try { WebAudio.unlock(); } catch {}      // inside the gesture itself: iOS Safari opens the output only there
         window.removeEventListener('keydown', go, true); play.removeEventListener('click', go);
         resolve();
       };
@@ -39983,9 +40578,10 @@ const $Boot = {
     else await $Boot.waitForGesture();
     try { WebAudio.unlock(); } catch (e) { console.warn('audio unlock', e); }
     const start = $Boot.el('start'); start.classList.add('gone'); setTimeout(() => start.remove(), 600);
-    try { SwiftUIKit.launch(new BruceRunApp(), $Boot.el('app')); }
+    try { $Boot.app = new BruceRunApp(); SwiftUIKit.launch($Boot.app, $Boot.el('app')); }
     catch (e) { $Boot.fail('The game could not start.', e); start.classList.remove('gone'); throw e; }
     window.BRUCE_READY = true;
+    try { $Save.boot(); } catch (e) { console.warn('save boot', e); }      // Round 7A: keep storage for good; a note when this window cannot keep it
   },
 };
 // Tilt without a phone (Pocket Court on a Chromebook): the arrow keys / WASD held tip the "phone" that way (CMMotionManager.$virtual);
@@ -40000,6 +40596,61 @@ const $Tilt = { held: new Set(), keys: { ArrowLeft: [-1, 0], KeyA: [-1, 0], Arro
 window.addEventListener('keydown', e => { if ($Tilt.keys[e.code] && !e.metaKey && !e.ctrlKey) { $Tilt.held.add(e.code); $Tilt.update(); } });
 window.addEventListener('keyup', e => { if ($Tilt.held.delete(e.code)) $Tilt.update(); });
 window.addEventListener('blur', () => { $Tilt.held.clear(); $Tilt.update(); });
+// Web glue (Round 6B): laptop keys, pausing when the page is hidden, sound after iOS takes it away, no browser zoom on phones.
+const $WebKeys = {
+  game() { try { return $Boot.app?.holder?.game ?? UIView.$firstResponder?.game ?? null; } catch { return null; } },
+  typing(t) { return !!t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable); },
+  eat(e) { e.preventDefault(); e.stopPropagation(); },
+  /** Window capture phase, so it comes before the game's own keys (TouchView.pressesBegan: arrows, WASD, Space, Enter). */
+  onKey(e) {
+    if (!window.BRUCE_READY || e.metaKey || e.ctrlKey || e.altKey || $WebKeys.typing(e.target)) return;
+    const g = $WebKeys.game(); if (!g) return;
+    const s = g.state, k = e.code, esc = k === 'Escape', go = k === 'Enter' || k === 'NumpadEnter' || k === 'Space';
+    const onButton = e.target?.getAttribute?.('role') === 'button' && go;      // a button that has the keyboard focus (Tab) takes Enter/Space itself
+    if ($web.save && !$web.tour) {                                          // the save sheet: Esc closes it; nothing reaches the game
+      if (onButton) return;
+      if (esc) $web.closeSave();
+      if (esc || go || k.startsWith('Arrow') || 'KeyW KeyA KeyS KeyD KeyM KeyP'.includes(k)) $WebKeys.eat(e);
+      return;
+    }
+    if ($web.tour || WebLayer.auto(s)) {                                    // the tour: Esc skips it, Enter/Space/→ go on, ← goes back; nothing reaches the game
+      if (onButton) return;
+      if (esc) $web.finishTour(); else if (go || k === 'ArrowRight') { if (!e.repeat) $web.step(1); } else if (k === 'ArrowLeft') $web.step(-1);
+      if (esc || go || k.startsWith('Arrow') || 'KeyW KeyA KeyS KeyD'.includes(k)) $WebKeys.eat(e);
+      return;
+    }
+    if (e.repeat) return;
+    if (k === 'KeyM') { g.toggleSound(); $WebKeys.eat(e); return; }
+    if (esc && $swLayerStack.length) {                                      // a sheet, an alert or a full-screen page on top: closed
+      const top = $swLayerStack[$swLayerStack.length - 1];
+      if (top.props?.k === 'fullScreenCover' && s.options && $swLayerStack.length === 1) g.setOptions(false); else top.$dismiss();
+      $WebKeys.eat(e); return;
+    }
+    if (s.paused) { if (esc || k === 'KeyP' || (go && !onButton)) { g.setPaused(false); $WebKeys.eat(e); } return; }
+    if (s.phase === Phase.playing || s.phase === Phase.starting) { if ((esc || k === 'KeyP') && s.countdown === 0) { g.setPaused(true); $WebKeys.eat(e); } return; }
+    if (s.phase === Phase.over && !onButton) { if (go) { g.start(); $WebKeys.eat(e); } else if (esc) { g.menu(); $WebKeys.eat(e); } return; }
+    if (s.phase === Phase.menu && esc) {                                    // back out of a page
+      const close = s.closeUp ? () => g.setCloseUp(false) : s.settings ? () => g.setSettings(false) : s.gallery ? () => g.setGallery(false)
+        : s.achievements ? () => g.setAchievements(false) : s.daily ? () => g.setDaily(false) : s.leaderboard ? () => g.setLeaderboard(false)
+        : s.miniGames && !g.miniOn ? () => g.setMiniGames(false) : s.talk ? () => g.setTalk(false) : null;
+      if (close) { close(); $WebKeys.eat(e); }
+    }
+  },
+};
+window.addEventListener('keydown', $WebKeys.onKey, true);
+// Enter/Space on a focused button is that button's (the kit's own onKeyDown), not also a jump or a run start for TouchView's window listener
+document.addEventListener('keydown', e => { if ((e.code === 'Space' || e.code === 'Enter') && e.target?.getAttribute?.('role') === 'button') e.stopPropagation(); });
+// A mouse or a finger leaves no focus ring behind on the button it pressed (a later Space would press it again); Tab still focuses
+window.addEventListener('pointerup', () => setTimeout(() => { const a = document.activeElement; if (a?.getAttribute?.('role') === 'button' && !a.matches(':focus-visible')) a.blur(); }, 0), true);
+// The run pauses as soon as the page is hidden (another tab, the phone locked, the app switcher) and stays paused until he resumes
+const $webHide = () => { if (window.BRUCE_READY) $WebKeys.game()?.setPaused(true); };
+document.addEventListener('visibilitychange', () => { if (document.hidden) $webHide(); });
+window.addEventListener('pagehide', $webHide);
+// iOS suspends audio when the page is hidden or a call comes in: the next touch or key opens it again
+for (const ev of ['touchend', 'pointerup', 'keydown']) window.addEventListener(ev, () => { if (window.BRUCE_READY && !WebAudio.isRunning && WebAudio.$engines.size) { try { WebAudio.unlock(); } catch {} } }, { passive: true, capture: true });
+// No pinch zoom (iOS ignores user-scalable=no) and no double-tap zoom
+document.addEventListener('gesturestart', e => e.preventDefault());
+document.addEventListener('dblclick', e => e.preventDefault(), { passive: false });
 window.$eval = src => eval(src);      // testing: tools/run.mjs --eval "$eval('Game')" reaches the bundle's names
 runOnLoad();      // CONTRACT: onLoad(...) bodies run once every file has been declared
 $Boot.run();
