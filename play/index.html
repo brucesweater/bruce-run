@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#000000">
+<meta name="description" content="Bruce Run: the endless runner from the iPhone, in your browser. No sign-in, keyboard, mouse or touch.">
+<title>Bruce Run</title>
+<link rel="icon" href="./assets/icon_AppIcon_180.png">
+<link rel="apple-touch-icon" href="./assets/icon_AppIcon_180.png">
+<script type="importmap">{"imports": {"three": "./vendor/three/three.module.min.js", "three/addons/": "./vendor/three/addons/", "htm/preact": "./vendor/htm-preact.module.js"}}</script>
+<link rel="modulepreload" href="./vendor/three/three.module.min.js">
+<link rel="modulepreload" href="./vendor/htm-preact.module.js">
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<div id="app" aria-live="polite"></div>
+<div id="start" role="dialog" aria-label="Bruce Run">
+  <div class="start-col">
+    <h1 class="start-title">BRUCE RUN</h1>
+    <p class="start-sub" id="start-sub">Loading…</p>
+    <div class="start-bar" aria-hidden="true"><div class="start-fill" id="start-fill"></div></div>
+    <button class="start-play" id="start-play" type="button" disabled>Play</button>
+    <ul class="start-keys">
+      <li><kbd>←</kbd><kbd>→</kbd> or <kbd>A</kbd><kbd>D</kbd> change lane</li>
+      <li><kbd>↑</kbd> <kbd>W</kbd> or <kbd>Space</kbd> jump</li>
+      <li><kbd>↓</kbd> or <kbd>S</kbd> slide</li>
+      <li><kbd>Enter</kbd> start a run</li>
+      <li>Mouse or finger: swipe to move, click or tap to jump</li>
+    </ul>
+    <p class="start-note" id="start-note"></p>
+  </div>
+</div>
+<noscript><p class="nojs">Bruce Run needs JavaScript turned on.</p></noscript>
+<script type="module" src="./game.js"></script>
+</body>
+</html>
