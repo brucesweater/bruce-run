@@ -10482,9 +10482,10 @@ class Records {
       default: return Records.d.integer({forKey: "rec." + s.rawValue});
     }
   }
-  static add(s, n = 1) { if (!(n !== 0)) return; Records.d.set(Records.d.integer({forKey: "rec." + s.rawValue}) + n, {forKey: "rec." + s.rawValue}); }
-  static best(s, n) { if (n > Records.d.integer({forKey: "rec." + s.rawValue})) { Records.d.set(n, {forKey: "rec." + s.rawValue}); } }
+  static add(s, n = 1) { if (!(n !== 0) || Records.off) return; Records.d.set(Records.d.integer({forKey: "rec." + s.rawValue}) + n, {forKey: "rec." + s.rawValue}); }
+  static best(s, n) { if (Records.off) return; if (n > Records.d.integer({forKey: "rec." + s.rawValue})) { Records.d.set(n, {forKey: "rec." + s.rawValue}); } }
   static saw(s, id) {
+    if (Records.off) return;
     let a = cast(Records.d.array({forKey: "rec." + s.rawValue}), Array) ?? [];
     if (!a.contains(id)) { a.append(id); Records.d.set(a, {forKey: "rec." + s.rawValue}); }
   }
@@ -10494,7 +10495,7 @@ class Records {
   static get claimed() { return new Set(Records.d.stringArray({forKey: "achievementsClaimed"}) ?? []); }
   static set claimed(newValue) { Records.d.set([...newValue].sorted(), {forKey: "achievementsClaimed"}); }
 }
-statics(Records, { d: () => UserDefaults.standard });
+statics(Records, { d: () => UserDefaults.standard, off: () => false });      // off: a practice run (GAMEPLAY-10 B2) records nothing
 
 class Achievement extends Struct {
   constructor({id, title, detail, icon, goal, reward, progress} = {}) {
@@ -10820,8 +10821,28 @@ class Dice {
   static bool() { return (Dice.next() & 1n) === 1n; }
   static pick(a) { return a[Number(Dice.next() % BigInt(a.length))]; }
   static shuffled(a) { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { a.swapAt(i, Dice.int([0, i])); } return a; }
+  // GAMEPLAY-10 B1: the course's own stream. `Dice.course` is the SAME RUN seed (null: an ordinary run, the course as random as
+  // ever). While a stretch of course is laid (World.spawnOne) the draws come from the same SplitMix64 seeded with the course seed
+  // and the stretch's number, so pictures, weather or effects drawing from the global stream never shift the course, and a stretch
+  // that drew more or less (a model not loaded yet) never shifts the next. Looks laid inside a stretch go back to the global stream (art).
+  static onCourse(key, fn) {
+    const c = Dice.course; if (c == null) return fn();
+    const saved = Dice.state, was = Dice.inCourse;
+    if (!was) { Dice.artState = saved; }
+    Dice.state = u64(u64(u64(c) ^ u64(BigInt(Math.trunc(key)) * 0xD1B54A32D192ED03n)) * 0x9E3779B97F4A7C15n) | 1n; Dice.inCourse = true;
+    try { return fn(); } finally { Dice.state = was ? saved : Dice.artState; Dice.inCourse = was; }
+  }
+  /// Inside a stretch of course: draws for looks only (props, crate tilt, a flag), from the global stream.
+  static art(fn) {
+    if (!Dice.inCourse) return fn();
+    const c = Dice.state; Dice.state = Dice.artState; Dice.inCourse = false;
+    try { return fn(); } finally { Dice.artState = Dice.state; Dice.state = c; Dice.inCourse = true; }
+  }
+  /// SAME RUN: today's seed, UInt64(days since 2026-01-01 in UTC) * 1_000_003 + 77.
+  static get daySeed() { return u64(BigInt(Dice.dayNumber) * 1000003n + 77n); }
+  static get dayNumber() { return max(0, floor((Date.now() - Date.UTC(2026, 0, 1)) / 86400000)); }
 }
-statics(Dice, { state: () => null });
+statics(Dice, { state: () => null, course: () => null, inCourse: () => false, artState: () => null });
 
 class Art {
   static image(w, h, opts, draw) {
@@ -13630,6 +13651,9 @@ class GameState extends ObservableObject {
       hint: null,
       moveTip: null,                                                       // a move being taught (Moves.swift)
       popups: [],
+      chain: 0,                                                            // GAMEPLAY-10 A4: the chain shown under the multiplier (0: none)
+      skill: 0, skillLine: "", modeLine: "", newBestSkill: false,          // A5: the results' skill line; B1/B2: SAME RUN · date / PRACTICE
+      sameRun: false, practiceRun: false, practicePick: false,             // this run is today's SAME RUN / counts for nothing; the practice picker is open
       logo: false,
       flash: 0,
       caption: null,                                                       // trailer-style lines during the opening
@@ -14994,7 +15018,46 @@ extend(Game, class {
       if (this.phase === Phase.intro) { this.pendingSkip = true; } else if (this.phase === Phase.playing && !this.paused) { this.pending.append(Swipe.up); }
     } finally { this.lock.unlock(); }
   }
-  start() { this.setCloseUp(false); this.lock.lock(); this.pendingStart = true; this.fastNext = false; this.lock.unlock(); Sound.shared.play(SFX.tap); }
+  start() { this.setCloseUp(false); this.lock.lock(); this.pendingStart = true; this.fastNext = false; this.sameNext = this.phase === Phase.over && this.sameRun; this.practiceNext = this.phase === Phase.over ? this.practice : null; this.lock.unlock(); Sound.shared.play(SFX.tap); }      // (RUN AGAIN after a SAME RUN or PRACTICE runs it again)
+  /// GAMEPLAY-10 B1: SAME RUN, today's course (the same for everyone, from the day's seed), from New York. The first attempt of the day counts.
+  startSame() { this.setCloseUp(false); this.lock.lock(); this.pendingStart = true; this.fastNext = false; this.sameNext = true; this.practiceNext = null; this.lock.unlock(); Sound.shared.play(SFX.tap); }
+  /// GAMEPLAY-10 B2: PRACTICE from a city he owns at a start speed (0 start, 1 cruise, 2 top): no coins, nothing saved.
+  startPractice({theme, speed} = {}) { this.setCloseUp(false); this.state.practicePick = false; this.lock.lock(); this.pendingStart = true; this.fastNext = false; this.sameNext = false; this.practiceNext = tup({theme: theme, speed: speed}); this.lock.unlock(); Sound.shared.play(SFX.tap); }
+  /// R (web) or RESTART in a practice run (or an unscored SAME RUN): straight into it again, mid-run too.
+  restartPractice() { if (!this.practiceRun) return; this.lock.lock(); this.pendingStart = true; this.sameNext = this.sameRun; this.practiceNext = this.practice; this.lock.unlock(); }
+  /// The metres a start speed stands for: World.far puts the pace where it is that far on (start 0, cruise 1222 m, top 4022 m).
+  static practiceFar(speed) {
+    const cruise = (World.cruiseSpeed - World.startSpeed) / World.gainPer100m * 100, top = cruise + (World.topSpeed - World.cruiseSpeed) / World.lateGainPer100m * 100;
+    return [0, cruise, top][max(0, min(2, speed))];
+  }
+  /// Today's SAME RUN record: tup({day, best, attempts, skill}) (a new day starts afresh).
+  static get todaySameRun() {
+    const d = UserDefaults.standard.dictionary({forKey: "todaySameRun"}), day = Dice.dayNumber;
+    if (d == null || Int(d.get("day") ?? -1) !== day) return tup({day: day, best: 0, attempts: 0, skill: 0});
+    return tup({day: day, best: Int(d.get("best") ?? 0), attempts: Int(d.get("attempts") ?? 0), skill: Int(d.get("skill") ?? 0)});
+  }
+  static set todaySameRun(t) { UserDefaults.standard.set(new Map([["day", t.day], ["best", t.best], ["attempts", t.attempts], ["skill", t.skill]]), {forKey: "todaySameRun"}); }
+  static get sameRunDate() { const d = new Date(Date.UTC(2026, 0, 1) + Dice.dayNumber * 86400000); return d.toISOString().slice(0, 10); }
+  /// Sets up the kind of run asked for (at the top of beginRun): the course's stream, the start city and pace, and what is saved.
+  beginMode() {
+    if (this.modeHome != null) { this.homeTheme = this.modeHome; this.modeHome = null; }      // back to his own city after a SAME RUN or a practice
+    this.sameRun = this.sameNext; this.practice = this.practiceNext; this.sameNext = false; this.practiceNext = null;
+    Dice.course = this.sameRun ? Dice.daySeed : null;
+    World.far = this.practice != null ? Game.practiceFar(this.practice.speed) : UserDefaults.standard.float({forKey: "far"});
+    let city = null;
+    if (this.sameRun) {
+      const t = Game.todaySameRun; this.sameScored = t.attempts === 0; t.attempts += 1; Game.todaySameRun = t;      // one scored attempt a day; the rest are practice
+      city = Theme.all.firstIndex_where(e => e.place === Place.newYork) ?? 0;
+    } else { this.sameScored = false; }
+    if (this.practice != null) { city = this.practice.theme; }
+    if (city != null && city !== this.homeTheme) { this.modeHome = this.homeTheme; this.homeTheme = city; }
+    this.practiceRun = this.practice != null || (this.sameRun && !this.sameScored);
+    Records.off = this.practiceRun;
+    if (this.sameRun || this.practice != null) { this.fastNext = false; }
+    const same = this.sameRun, pr = this.practiceRun;
+    this.ui(s => { s.sameRun = same; s.practiceRun = pr; s.chain = 0; });
+    if (DEBUG) { NSLog("BR mode same=%d scored=%d practice=%d far=%.0f course=%@", same ? 1 : 0, this.sameScored ? 1 : 0, this.practice != null ? 1 : 0, World.far, `${Dice.course}`); }
+  }
   /// Fast Mode: a run that only gets faster (World.speed), on its own leaderboard.
   startFast() { this.setCloseUp(false); this.lock.lock(); this.pendingStart = true; this.fastNext = true; this.lock.unlock(); Sound.shared.play(SFX.tap); }
 
@@ -15126,6 +15189,8 @@ Game.TalkAct = class TalkAct extends SwiftEnum {};
 SwiftEnum.cases(Game.TalkAct, ['dance', 'flip', 'spin', 'run', 'outfit']);
 
 fields(Game, self => {
+  // GAMEPLAY-10 B1/B2: SAME RUN and PRACTICE (asked for, and this run)
+  self.sameNext = false; self.sameRun = false; self.sameScored = false; self.practiceNext = null; self.practice = null; self.practiceRun = false; self.modeHome = null; self.lastChain = 0;
   // Heaven's sky (blue overhead, gold at the horizon, a sun throwing rays, clouds all round) and Hell's (black and red, volcanoes,
   // a blood moon, embers drifting up). Both ride with the camera like the city's sky, drawn first and never written to depth.
   self.heavenSky = new SCNNode(); self.hellSky = new SCNNode(); self.halo = new SCNNode(); self.horns = new SCNNode(); self.embers = new SCNParticleSystem();
@@ -15206,6 +15271,7 @@ extend(Game, class {
   }
   /// Something counted towards today's challenges; any it finishes get a cheer.
   daily(k, v = 1, {place = null} = {}) {
+    if (this.practiceRun) return;                                         // (practice counts for nothing)
     const done = Daily.note(k, v, {place: place == null ? null : Theme.city(place)});      // either half of a paired city is that city
     if (done.isEmpty) return;
     this.popup("📅 " + T("DAILY CHALLENGE DONE!"), -1); Sound.shared.play(SFX.best); this.ui(s => { s.dailyClaimable = Daily.claimable; });
@@ -15567,7 +15633,7 @@ extend(Game, class {
       }
     }
     if (wantMenu && (this.phase === Phase.over || this.phase === Phase.playing)) { this.toMenu(); }
-    if (wantStart && (this.phase === Phase.menu || this.phase === Phase.over)) { this.beginRun(); }
+    if (wantStart && (this.phase === Phase.menu || this.phase === Phase.over || (this.practiceRun && (this.phase === Phase.playing || this.phase === Phase.dying || this.phase === Phase.starting)))) { this.beginRun(); }      // (practice: R restarts mid-run)
 
     let anim = new AnimInput();
     switch (this.phase) {
@@ -17045,7 +17111,7 @@ extend(Game, class {
   }
 
   beginRun() {
-    Dice.seed(null);
+    Dice.seed(null); this.beginMode();
     this.runBestMult = 1; this.runCounts = new Map(); Records.saw(Stat.cities, Theme.index);
     this.fastRun = this.fastNext || Game.fastTest; this.fastNext = false;
     this.lastRunOn = Theme.all[this.homeTheme].place === Place.lastRun && LastRun.unlocked;      // a run in its world is the Last Run
@@ -17054,7 +17120,7 @@ extend(Game, class {
     this.runTime = 0; this.switchAt = 0; this.lastSwitch = -3; this.lastAuto = -1; this.switchTo = null; this.switchSwapAt = Infinity; this.switchSince = 0; this.lastHead = ""; this.lastChips = []; this.lastDanger = false; this.flyK = 0; this.trailHex = null; this.overYaw = 0; this.lastLetters = -1; this.lastHandsome = -2; this.path = [];
     this.setRealm(null);
     this.backHome();
-    this.world.tutorial = this.runs < 3 && !this.lastRunOn;               // after three runs the course is random from the very first roof
+    this.world.tutorial = this.runs < 3 && !this.lastRunOn && !this.sameRun;      // (SAME RUN: the same course for everyone)               // after three runs the course is random from the very first roof
     this.runDoors = 0; this.runPowers = 0; this.cityFrom = 0; this.dailyWords = 0; this.weekCoinsFrom = 0; this.weekCoins = 0; this.weekMetres = 0;
     this.bestAtStart = Records.value(Stat.bestRun); this.world.bestMark = this.bestAtStart > 60 ? this.bestAtStart : null; this.passedBest = false;      // a flag where his best run ended (set before the first roofs are laid)
     this.world.reset(); this.runner.reset(); this.hero.setFace(null); this.resetWorlds();
@@ -17066,10 +17132,10 @@ extend(Game, class {
     this.heroHolder.simdPosition = V3(0, 0, 0);
     this.camY = 0; this.shownLogoWave = false;
     this.trail.birthRate = 0; this.speedLines.birthRate = 0; this.sparks.birthRate = 0;
-    this.runs += 1; UserDefaults.standard.set(this.runs, {forKey: "runs"});
+    if (!this.practiceRun) { this.runs += 1; UserDefaults.standard.set(this.runs, {forKey: "runs"}); }      // (practice counts for nothing)
     this.tipShown = null; this.tipAt = -99; this.tipSlowT = 0; this.untaught = new Set(Stunt.allCases.filter(s => s.needsTip));
     this.readyDrop(); this.itemPending = false;
-    if (this.lastRunOn) { this.dropNext = Infinity; }                     // (nothing drops in the Last Run: it is all his already)
+    if (this.lastRunOn || this.practiceRun) { this.dropNext = Infinity; }     // (nor in practice: nothing to win)                     // (nothing drops in the Last Run: it is all his already)
     this.shown = tup({score: -1, orbs: -1, mult: 0, flow: -1, rush: false, hint: null});
     this.applyTimeOfDay(0);
     this.ui(s => { s.logo = false; s.newBest = false; s.popups = []; s.hint = null; s.moveTip = null; s.score = 0; s.orbs = 0; s.mult = 1; s.flow = 0; s.rush = false; s.letters = 0; s.powers = []; s.danger = false; s.handsome = false; s.looks = Runner.maxLooks;
@@ -17083,6 +17149,9 @@ extend(Game, class {
     const ran = this.runner.distance;                                     // what he thinks of the run, said once he is back on the menu
     this.afterRunLine = ran < 1 ? null : this.state.newBest ? ["New record! Did you see that?", Move.cheer] : ran < 300 ? ["Again! One more!", Move.shrug] : this.state.shortBy > 0 && this.state.shortBy < 25 ? ["So close! Try again?", Move.why] : null;
     Dice.seed(null);
+    if (this.modeHome != null) { this.homeTheme = this.modeHome; this.modeHome = null; }      // (after a SAME RUN or a practice: his own city again)
+    Dice.course = null; World.far = UserDefaults.standard.float({forKey: "far"}); Records.off = false; this.sameRun = false; this.practice = null; this.practiceRun = false;
+    this.ui(s => { s.sameRun = false; s.practiceRun = false; s.chain = 0; });
     this.setRealm(null);
     this.backHome();
     this.world.reset(); this.runner.reset(); this.camY = 0; this.overYaw = 0; this.hero.setFace(null);
@@ -17247,6 +17316,7 @@ extend(Game, class {
       const name = (other != null ? Theme.all[other.rawValue].icon + " " + T(Theme.all[other.rawValue].name) : null) ?? "";
       this.ui(s => { s.switchLeft = sw; s.switchTo = name; s.switchAuto = auto; });
     }
+    { const ch = this.runner.chain >= 2 ? this.runner.chain : 0; if (ch !== this.lastChain) { this.lastChain = ch; this.ui(s => { s.chain = ch; }); } }      // GAMEPLAY-10 A4: CHAIN x<n> under the multiplier
     if (head !== this.lastHead) { this.lastHead = head; this.lastTick = tick; this.ui(s => { s.ticker.headline = head; }); }      // the score and the coins: the HUD's ticker only (Ticker)
     if (now.orbs !== this.shown.orbs) { this.shown.orbs = now.orbs; this.ui(s => { s.ticker.orbs = now.orbs; }); }
     if (!eq(chips, this.lastChips) || danger !== this.lastDanger || looks !== this.lastLooks || held !== this.lastLetters || glamour !== this.lastHandsome || now.mult !== this.shown.mult || now.flow !== this.shown.flow || now.rush !== this.shown.rush || now.hint !== this.shown.hint) {
@@ -17271,6 +17341,7 @@ extend(Game, class {
   }
   /// Heaven, Hell and his own world each drop their outfit once a visit, a little way in (no city drops one any more, 2026-10-22).
   lookForItem(p) {
+    if (this.practiceRun) return;                                         // (no outfits found in practice)
     if (this.itemPending) { const r = this.runner.realm; if (r != null) { const o = Outfit.found({in: r}); if (o != null && this.world.itemDrop == null && this.world.dropItem(o, {near: p.z + this.runner.speed * 5})) { this.itemPending = false; NSLog("BR item %@ dropped", o.name); } } }
     const d = this.world.itemDrop; if (d == null) return;
     const reach = this.runner.has(Power.magnet) || this.runner.realm != null ? 3.4 : 1.35;      // (a realm's own outfit is caught from the next lane too: it is the prize of the visit)
@@ -18216,10 +18287,11 @@ extend(Game, class {
 
   finishRun() {
     const d = UserDefaults.standard, orbs = this.runner.orbs, score = this.runner.score, metres = Int(this.runner.distance);
-    const old = this.bestMetres({fast: this.fastRun}), isBest = metres > old && metres > 0;      // his best is how far he ran, on this run's own board (a Fast Mode run against Fast Mode's)
+    const pr = this.practiceRun;                                            // GAMEPLAY-10 B2: practice (or a SAME RUN already scored today) saves nothing
+    const old = this.bestMetres({fast: this.fastRun}), isBest = !pr && metres > old && metres > 0;      // his best is how far he ran, on this run's own board (a Fast Mode run against Fast Mode's)
     const board = new RunRecord({metres: metres, score: score, date: new Date(), place: Theme.city(this.homeTheme), outfit: this.wearing.rawValue});
-    const rank = Leaderboard.add(board, {to: this.fastRun ? Leaderboard.Board.fast : Leaderboard.Board.normal});      // by how far, not the score; the Moon's metres count too (his wish, 2026-10-27)
-    this.weeklyLeg();                                                       // THIS WEEK: the coins picked up in the week's city count twice, and how far he ran in it goes on its board
+    const rank = pr ? null : Leaderboard.add(board, {to: this.fastRun ? Leaderboard.Board.fast : Leaderboard.Board.normal});      // by how far, not the score; the Moon's metres count too (his wish, 2026-10-27)
+    if (!pr) { this.weeklyLeg(); } else { this.weekCoins = 0; this.weekMetres = 0; }      // THIS WEEK: the coins picked up in the week's city count twice, and how far he ran in it goes on its board
     const weekRank = this.weekMetres > 0 ? Leaderboard.add(new RunRecord({metres: this.weekMetres, score: score, date: new Date(), place: Weekly.city, outfit: this.wearing.rawValue}), {to: Leaderboard.Board.week}) : null;
     if (rank === 1 || weekRank === 1) { Task.detached({priority: 'utility'}, async () => { await WorldBoard.submit(); }); }      // a new best of his own goes to the world leaderboard
     if (DEBUG) {
@@ -18238,9 +18310,9 @@ extend(Game, class {
     }
     const act = Game.acts[this.lossAct];
     this.hero.setFace(isBest ? "smile" : act.face);
-    if (score > d.integer({forKey: "best"}) && !this.fastRun) { d.set(score, {forKey: "best"}); }      // (the best score is still kept, though nothing shows it now)
+    if (score > d.integer({forKey: "best"}) && !this.fastRun && !pr) { d.set(score, {forKey: "best"}); }      // (the best score is still kept, though nothing shows it now)
     if (isBest) { Sound.shared.play(SFX.best); Haptics.win(); } else { Sound.shared.play(SFX.sad, {volume: this.fell ? 0.6 : 0.9}); }
-    Shop.earn(orbs);                                                        // every coin of the run goes into the wallet
+    if (!pr) { Shop.earn(orbs); }                                           // every coin of the run goes into the wallet (none in practice)
     const runsBefore = Unlocks.runs;
     Records.best(Stat.bestRun, metres); Records.add(Stat.totalDistance, metres); Records.add(Stat.totalCoins, orbs); Records.add(Stat.runs);      // for the achievements
     const runsNow = Unlocks.runs, opened = Unlocks.opened({from: runsBefore, to: runsNow});      // what this run opened (Unlocks.swift)
@@ -18248,7 +18320,7 @@ extend(Game, class {
       s.runsDone = runsNow;
       if (!opened.isEmpty) { this.toastNow("🔓 " + T("NEW") + ": " + opened.map(x => T(x.name)).joined_separator(" · ")); Sound.shared.play(SFX.legend, {volume: 0.6}); }
     });
-    this.daily(Daily.Kind.coins, orbs); this.daily(Daily.Kind.coinsDay, orbs); this.daily(Daily.Kind.runs); this.daily(Daily.Kind.words, this.runner.wordsDone);      // and for today's challenges: distance by Fast Mode counts only for its own one
+    this.daily(Daily.Kind.coins, orbs);      // (daily() does nothing in practice) this.daily(Daily.Kind.coinsDay, orbs); this.daily(Daily.Kind.runs); this.daily(Daily.Kind.words, this.runner.wordsDone);      // and for today's challenges: distance by Fast Mode counts only for its own one
     if (this.fastRun) { this.daily(Daily.Kind.fastFar, metres); }
     else { const m = Int(this.runner.distance - this.cityFrom); this.daily(Daily.Kind.cityRun, m, {place: Theme.current.place}); this.daily(Daily.Kind.cityDay, m, {place: Theme.current.place}); this.daily(Daily.Kind.runFar, metres); this.daily(Daily.Kind.dayDistance, metres); this.daily(Daily.Kind.score, score); }
     Records.best(Stat.wordsInRun, this.runner.wordsDone); Records.best(Stat.bestMult, this.runBestMult); Records.best(Stat.longestRun, Int(this.runTime));
@@ -18259,6 +18331,14 @@ extend(Game, class {
     const best = this.bestText({fast: this.fastRun}), mood = isBest ? "🏆" : this.fell ? "🕳️" : act.mood, line = isBest ? "Bruce is proud of you" : this.fell ? "Bruce is long gone" : act.line;      // (the run is on its board by now: the best includes it)
     this.ui(s => { s.title = isBest ? "NEW BEST!" : "WIPEOUT"; s.resultText = formatted(metres) + " m"; s.orbs = orbs; s.metres = metres; s.newBest = isBest; s.bestText = best; s.shortBy = isBest ? 0 : old - metres;
                    s.metres = metres; s.doorIn = -1; s.mood = mood; s.moodLine = line; s.boardRank = rank; });
+    // GAMEPLAY-10 A5: the skill of the run, under the distance, and the best kept ("bestSkill"); B1: today's SAME RUN
+    const r = this.runner, skill = Int(r.skill), bestSkill = d.integer({forKey: "bestSkill"});
+    if (!pr && skill > bestSkill) { d.set(skill, {forKey: "bestSkill"}); }
+    if (this.sameRun && this.sameScored) { const t = Game.todaySameRun; t.best = max(t.best, metres); t.skill = max(t.skill, skill); Game.todaySameRun = t; }
+    const skillLine = fmt(T("%d close calls · %d threads · best chain x%d"), r.closeCalls, r.threads, r.bestChain);
+    const mode = this.sameRun ? T("SAME RUN") + " · " + Game.sameRunDate + (this.sameScored ? "" : " · " + T("PRACTICE")) : this.practice != null ? T("PRACTICE") + " · " + T("nothing saved") : "";
+    this.ui(s => { s.skill = skill; s.skillLine = skillLine; s.modeLine = mode; s.newBestSkill = !pr && skill > bestSkill && skill > 0; });
+    NSLog("BR skill %d (best %d): %d close calls, %d threads, best chain x%d, mode '%@'", skill, pr ? bestSkill : max(skill, bestSkill), r.closeCalls, r.threads, r.bestChain, mode);
     if (DEBUG) {
       if (UserDefaults.standard.bool({forKey: "showDrop"})) { this.ui(s => { s.droppedBox = false; }); }      // `-showDrop YES` (testing): the results as if a box had dropped
     }
@@ -25085,6 +25165,7 @@ SwiftEnum.cases(RunnerEvent,
 
 class Runner {
   static gravity = 30; static jumpV = 9.6; static flipV = 9.0; static padV = 17.5; static rushTime = 8; static laneSnap = 34;
+  static chainGap = 2.5; static closeCallTime = 0.22;          // GAMEPLAY-10 A4, A3
 
   world = null;
   /// What pulls him down: less on the Moon (World.moonG).
@@ -25137,6 +25218,10 @@ class Runner {
   lastLaneChange = -9; prevLane = 0; lastOrb = -9; orbStreak = 0; clock = 0; slidStamp = -9;
   kong = false; airTricks = 0; carry = 0;
   finalScore = null;            // frozen at the moment of the crash: sliding to a stop earns nothing
+  // GAMEPLAY-10 A3-A5: skill. skill = every trick's points (as scored) + CLOSE CALL + THREAD + chain bonuses (all already in bonus too).
+  skill = 0; closeCalls = 0; threads = 0;
+  chain = 0; chainT = -9; bestChain = 0;  // tricks within 2.5 s of each other; cashed in 2.5 s after the last
+  mysteries = 0;                          // red envelopes opened (each draws from the course's stream on a SAME RUN)
 
   get distance() { return max(0, this.pos.z); }
   get multiplier() { return 1 + min(4, Int(this.flow)); }
@@ -25180,14 +25265,30 @@ class Runner {
     this.kong = false; this.airTricks = 0; this.carry = 0;
     this.powerLeft = Array.repeating(0, Power.allCases.count); this.gliding = false; this.graceT = 0; this.looks = Runner.maxLooks; this.looksT = 0; this.letterMask = 0; this.handsomeT = 0;
     this.word = 0; this.wordsDone = 0; this.tier = 0; this.warping = false; this.realm = null; this.velX = 0;
+    this.skill = 0; this.closeCalls = 0; this.threads = 0; this.chain = 0; this.chainT = -9; this.bestChain = 0; this.mysteries = 0;
   }
 
   /// A bonus the game gives him from outside: ON BEAT in The Song Is the World.
   award(name, points, {flow: add = 0.4} = {}) { this.trick(name, points, {flow: add}); }
   trick(name, points, {flow: add} = {}) {
-    this.bonus += points * this.multiplier * this.gain; this.flow = min(4.99, this.flow + add); this.events.append(RunnerEvent.trick(name, points * this.multiplier * this.gain));
+    const scored = points * this.multiplier * this.gain;
+    this.bonus += scored; this.flow = min(4.99, this.flow + add); this.events.append(RunnerEvent.trick(name, scored));
+    if (points > 0 && name !== "JACKPOT") {                                     // (a red envelope's jackpot is luck, not skill)
+      this.skill += scored;
+      this.chain = this.chain > 0 && this.clock - this.chainT <= Runner.chainGap ? this.chain + 1 : 1; this.chainT = this.clock; this.bestChain = max(this.bestChain, this.chain);
+    }
   }
+  /// GAMEPLAY-10 A4: 2.5 s with no new trick cashes the chain in: 10 · n · (n - 1) / 2 points from n = 2.
+  cashChain() {
+    const n = this.chain; this.chain = 0;
+    if (n < 2) return;
+    const pts = 10 * n * (n - 1) / 2;
+    this.bonus += pts; this.skill += pts; this.events.append(RunnerEvent.trick(`CHAIN x${n}`, pts));
+  }
+  /// A hit, a stumble or a crash: the chain ends with nothing, and nothing he was alongside is a close call any more.
+  breakChain() { this.chain = 0; for (const o of this.world?.obstacles ?? []) { o.closeCall = false; } }
   die(why, {fall} = {}) {
+    this.breakChain();
     this.finalScore = Int(this.distance) + this.bonus; this.dead = true; this.falling = fall;
     if (!fall) this.speed = -min(4, this.speed * 0.3);                           // he bounces back off whatever he hit instead of sliding on through it
     this.events.append(fall ? RunnerEvent.fall(why) : RunnerEvent.crash(why));
@@ -25200,8 +25301,9 @@ class Runner {
     let p = power;
     Records.saw(Stat.powers, power.rawValue);
     if (p === Power.mystery) {                                                  // a jackpot of coins, or one of the others at random
-      if (Dice.unit() < 0.35) { this.orbs += Upgrades.jackpot(); this.events.append(RunnerEvent.power(Power.mystery)); this.trick("JACKPOT", 300, {flow: 0.5}); return; }
-      p = Dice.pick(Power.timed);
+      this.mysteries += 1; const roll = Dice.onCourse(-this.mysteries, () => [Dice.unit(), Dice.pick(Power.timed)]);      // (SAME RUN: from the course's stream)
+      if (roll[0] < 0.35) { this.orbs += Upgrades.jackpot(); this.events.append(RunnerEvent.power(Power.mystery)); this.trick("JACKPOT", 300, {flow: 0.5}); return; }
+      p = roll[1];
     }
     // the Bodyguard runs on a clock again (20 s, or until it takes a hit); a second one only starts the clock afresh, it does not stack
     this.powerLeft[p.rawValue] = Upgrades.endless(p) ? Infinity : p.duration; Records.saw(Stat.powers, p.rawValue);      // (upgrades: Upgrades.swift; the top Bodyguard has no clock)
@@ -25214,7 +25316,7 @@ class Runner {
   }
 
   /// The hoverboard takes one hit for him, then it is gone.
-  spendBoard({at: p} = {}) { this.powerLeft[Power.board.rawValue] = 0; this.graceT = 1.3; this.stumbleT = 0; this.events.append(RunnerEvent.powerEnd(Power.board)); this.events.append(RunnerEvent.saved(p)); }
+  spendBoard({at: p} = {}) { this.breakChain(); this.powerLeft[Power.board.rawValue] = 0; this.graceT = 1.3; this.stumbleT = 0; this.events.append(RunnerEvent.powerEnd(Power.board)); this.events.append(RunnerEvent.saved(p)); }
 
   // MARK: Input
 
@@ -25270,7 +25372,23 @@ class Runner {
 
   shift(s) {
     const to = max(-World.maxLane, min(World.maxLane, this.lane + (s === Swipe.right ? 1 : -1)));
-    if (to !== this.lane) { this.prevLane = this.lane; this.lane = to; this.lastLaneChange = this.clock; this.events.append(RunnerEvent.lane); }
+    if (to !== this.lane) { this.prevLane = this.lane; this.lane = to; this.lastLaneChange = this.clock; this.events.append(RunnerEvent.lane); this.watchCloseCall(); }
+  }
+  /// GAMEPLAY-10 A3: the lane he has just left held something that would have hit him in under 0.22 s: if he now gets past it clean,
+  /// that is a CLOSE CALL. Not while flying or untouchable (Handsome, Mega, Sprint, the board, a save's grace): there was no danger.
+  watchCloseCall() {
+    const w = this.world; if (w == null || this.flying || this.handsome || this.has(Power.mega) || this.has(Power.sprint) || this.has(Power.board) || this.graceT > 0 || this.shieldT > 0 || this.speed <= 0) return;
+    const px = World.x(this.prevLane), h = this.bodyHeight;
+    for (const o of w.obstacles) {
+      if (o.done || o.closeCall || o.kind === ObKind.pad || !o.live) continue;
+      const t = (o.z0 - this.pos.z) / this.speed;
+      if (t > Runner.closeCallTime) break;
+      if (!(t > 0)) continue;
+      if (abs(px - o.x) >= o.halfW + 0.28) continue;                           // not in the lane he left
+      if (!(this.pos.y < o.y1 - 0.08 && this.pos.y + h > o.y0 + 0.05)) continue;  // over it or under it anyway
+      if (o.climb && this.pos.y > o.y1 - 0.85) continue;
+      o.closeCall = true;
+    }
   }
 
   takeOff(v) { this.vy = v; this.grounded = false; this.grinding = false; this.coyote = 0; this.jumps = 1; this.slideT = 0; this.rollT = -1; this.peakY = this.pos.y; this.airTricks = 0; }
@@ -25289,6 +25407,7 @@ class Runner {
 
   update({dt, world} = {}) {
     this.clock += dt;
+    if (this.chain > 0 && this.clock - this.chainT > Runner.chainGap) { this.cashChain(); }
     if (this.dead) {
       if (this.falling) { this.vy -= this.gravity * dt; this.pos = this.pos.plusY(this.vy * dt); this.pos = this.pos.plusZ(this.speed * 0.35 * dt); }
       else {
@@ -25407,6 +25526,8 @@ class Runner {
       const inColumn = abs(this.pos.x - o.x) < o.halfW + 0.28;
       if (o.z1 < this.pos.z - 0.1) {                                            // behind us now (generous at the back edge, so cutting in right after a wall is safe): a clean pass?
         o.done = true;
+        const close = o.closeCall; o.closeCall = false;
+        if (close && !inColumn) { this.closeCalls += 1; this.trick("CLOSE CALL", 20, {flow: 0.3}); }
         switch (o.kind) {
         case ObKind.low: if (inColumn && (this.kong || this.pos.y > o.y0 + 0.4)) { this.trick(this.kong ? "KONG VAULT" : "CLEAN JUMP", this.kong ? 45 : 20, {flow: 0.7}); this.kong = false; } break;
         case ObKind.bar: if (this.clock - this.slidStamp < 1.0) { this.trick("SLIDE", 20, {flow: 0.7}); } else { this.trick("OVER THE TOP", 60, {flow: 1.0}); } break;
@@ -25415,11 +25536,11 @@ class Runner {
             if (this.pos.y > o.y0 + 1.2) { this.trick("OVER THE WALL", 80, {flow: 1.0}); }
             else if (o.motion != null && this.graceT <= 0) { this.trick("DAREDEVIL", 50, {flow: 0.8}); }            // straight through a vent between blasts, or under an icicle before it falls
           }
-          else if (this.clock - this.lastLaneChange < 0.5 && abs(this.pos.x - o.x) < o.halfW + 1.5) { this.trick("NEAR MISS", 35, {flow: 0.7}); }
+          else if (!close && this.clock - this.lastLaneChange < 0.5 && abs(this.pos.x - o.x) < o.halfW + 1.5) { this.trick("NEAR MISS", 35, {flow: 0.7}); }      // (GAMEPLAY-10: a CLOSE CALL for this wall replaces it: one reward per dodge)
           break;
         case ObKind.drone:
           if (inColumn) { this.trick(this.clock - this.slidStamp < 1.0 ? "DRONE DUCK" : "DRONE HOP", 45, {flow: 0.8}); }
-          else if (abs(this.pos.x - o.x) < o.halfW + 1.7) { this.trick("CLOSE CALL", 30, {flow: 0.6}); }
+          else if (!close && abs(this.pos.x - o.x) < o.halfW + 1.7) { this.trick("CLOSE CALL", 30, {flow: 0.6}); }      // (a last-moment dodge out of its lane already counted above)
           break;
         case ObKind.pad: break;
         }
@@ -25453,6 +25574,7 @@ class Runner {
       const sideOn = o.climb && this.pos.z > o.z0 + 0.6 && this.prevLane !== this.lane && abs(World.x(this.prevLane) - o.x) >= o.halfW + 0.28;      // into the side of a train or a container, not its end
       const brushed = (o.kind === ObKind.low || o.kind === ObKind.wall) && (this.clock - this.lastLaneChange < 0.3 || sideOn) && this.prevLane !== this.lane && abs(World.x(this.prevLane) - o.x) >= o.halfW + 0.28;
       if ((clipped || brushed) && this.looks > 1) {
+        this.breakChain();
         this.looks -= 1; this.looksT = 0; this.stumbleT = 0.9; this.graceT = 0.45; this.kong = false; this.vaultT = -1; this.loseFlow();
         if (brushed) { this.lane = this.prevLane; this.lastLaneChange = this.clock; }      // bounced back into the lane he came from
         else { o.done = true; this.vy = max(this.vy, 4.5); this.grounded = false; this.jumps = 2; this.peakY = this.pos.y; this.airTricks = 0; }
@@ -25546,6 +25668,10 @@ class Runner {
         this.orbStreak = this.clock - this.lastOrb < 0.7 ? min(7, this.orbStreak + 1) : 0; this.lastOrb = this.clock;
         this.orbs += (this.handsome ? this.glory.gain : 1) * (this.has(Power.frenzy) ? 3 : 1); this.bonus += 5 * this.multiplier * this.gain; this.flow = min(4.99, this.flow + 0.03);
         this.events.append(RunnerEvent.orb(this.orbStreak));
+        if (o.weave > 0) {                                                      // GAMEPLAY-10 A2: the last orb of a weave, none of it missed: THREAD
+          const left = (world.weaves.get(o.weave) ?? 1) - 1;
+          if (left <= 0) { world.weaves.delete(o.weave); this.threads += 1; this.trick("THREAD", 30, {flow: 0.4}); } else { world.weaves.set(o.weave, left); }
+        }
       }
     }
     for (const k of world.letters) {
@@ -30649,6 +30775,7 @@ class Obstacle {
   why = null;                                          // what the wipeout screen says, when "ran into a wall" will not do
   faded = false;                                       // already behind him and cleared out of the camera's way
   turns = true;                                        // a sweeper that swings round into its run (a gate on a rail does not)
+  closeCall = false;                                   // a lane change took him out of its way at the last moment (GAMEPLAY-10 A3): passing it is a CLOSE CALL
   climbTo = null;                                      // a parked train or a container: the height of the top he can haul himself up onto from its end
   climb = false;                                       // a train or a container: arriving within reach of its top he goes up onto it, not into it
   spins = true;                                        // a low roller that turns over as it comes (chickens run instead)
@@ -30660,7 +30787,7 @@ class Obstacle {
 class WallZone extends Struct {      // a board to wall-run along; side is the outer lane it hangs beside
   constructor({side, z0, z1, y, gen = 0} = {}) { super(); this.side = side; this.z0 = z0; this.z1 = z1; this.y = y; this.gen = gen; }
 }
-class Orb { taken = false; sky = false; constructor(n, p) { this.node = n; this.p = p; } }
+class Orb { taken = false; sky = false; weave = 0; constructor(n, p) { this.node = n; this.p = p; } }      // weave: which weaving line it belongs to (0 none; GAMEPLAY-10 A2)
 /// One letter of the word he is spelling (`word` says which: his name, HANDSOME or LEGENDARY) and where in it the letter goes.
 class Letter { taken = false; constructor(w, i, n, p) { this.word = w; this.index = i; this.node = n; this.p = p; } }
 class Pickup { taken = false; constructor(k, n, p) { this.kind = k; this.node = n; this.p = p; } }
@@ -30734,6 +30861,7 @@ class World extends SwiftObject {
   bestMark = null;
   nextFlip = 120;
   nextPower = 0; lastPower = Power.mystery; powerDeck = [];
+  weaves = new Map(); weaveSerial = 0;          // GAMEPLAY-10 A2: orbs of each weaving line still lying on the roofs
   dealPower() {
     if (this.powerDeck.isEmpty) {
       let d = World.everyDeck.slice();
@@ -30875,7 +31003,7 @@ class World extends SwiftObject {
 
   reset() {
     this.sections.forEach(s => s.node.removeFromParentNode()); this.clearPhotoDrop(); this.clearItemDrop();
-    this.sections = []; this.roofs = []; this.obstacles = []; this.walls = []; this.orbs = []; this.hints = []; this.pickups = []; this.letters = [];
+    this.sections = []; this.roofs = []; this.obstacles = []; this.walls = []; this.orbs = []; this.weaves = new Map(); this.hints = []; this.pickups = []; this.letters = [];
     this.nextLetter = 110; this.letterCursor = 0; this.letterMask = 0; this.word = 0;
     this.warps = []; this.warpLeft = 0; this.warpCheck = World.lastRun ? Infinity : World.warpFrom; this.afterWarp = false; this.realm = Realm.tunnel; this.realmChunk = 0; this.testHellDone = false; this.testHeavenDone = false; this.testBruceDone = false; this.midas = false; this.poofs = []; this.showTunnel(false);
     this.doors = []; this.doorSeen = new Set(); this.nextDoor = World.lastRun ? Infinity : World.doorFirst; this.place = this.home; this.serial = 0; this.baseY = 0; this.drop = this.homeDrop; this.band = this.homeBand;
@@ -31075,10 +31203,58 @@ class World extends SwiftObject {
   }
   anyLane() { return Dice.pick(World.lanes); }
 
+  // GAMEPLAY-10 A1: weaving orb lines. Orbs 0-2 in lane a, 3-5 bend over to lane b (smoothstep), 6-7 in lane b, all at y + 0.9;
+  // with `via` (an S, 12 orbs): a, bend to via, via, bend to b (orbs 8-10), b. Each line has its own id: all of it taken is a THREAD.
+  orbWeave(sec, {from: a, to: b, z, y, n = 8, step = 1.7, via = null} = {}) {
+    this.weaveSerial += 1; const id = this.weaveSerial;
+    const xs = this.weaveXs({from: a, to: b, n: n, via: via});
+    for (let i = 0; i < xs.count; i++) { const o = this.orb(sec, V3(xs[i], y + 0.9, z + i * step)); o.weave = id; }
+    this.weaves.set(id, xs.count);
+  }
+  weaveXs({from: a, to: b, n = 8, via = null} = {}) {
+    const xs = [];
+    if (via == null) {
+      for (let i = 0; i < n; i++) { xs.append(i <= 2 ? World.x(a) : i <= 5 ? simd_mix(World.x(a), World.x(b), smooth(0, 1, (i - 2) / 4)) : World.x(b)); }
+    } else {
+      for (let i = 0; i < 12; i++) {
+        xs.append(i <= 2 ? World.x(a) : i <= 5 ? simd_mix(World.x(a), World.x(via), smooth(0, 1, (i - 2) / 4)) : i <= 7 ? World.x(via) : i <= 10 ? simd_mix(World.x(via), World.x(b), smooth(0, 1, (i - 7) / 4)) : World.x(b));
+      }
+    }
+    return xs;
+  }
+  /// Nothing already laid (the last row) stands where these orbs would be.
+  weaveFree(xs, {z, y, step} = {}) {
+    for (let i = 0; i < xs.count; i++) {
+      const oz = z + i * step, oy = y + 0.9;
+      if (this.obstacles.contains_where(o => o.z0 < oz + 1.0 && o.z1 > oz - 1.0 && abs(o.x - xs[i]) < o.halfW + 0.45 && o.y0 < oy + 0.6 && o.y1 > oy - 0.6)) return false;
+    }
+    return true;
+  }
+  /// The coins in the open lane of a row (the `if let open = ... { orbLine(...); freeLane = open }` places): a straight line as before, or
+  /// (0.35 below 600 m, 0.55 above) a weave from a free lane next to it into the open lane, its last orb 4 m before the row; above
+  /// 1500 m one weave in three is an S through all three lanes (only when the open lane is an outer one: the S has to end in it).
+  orbOpen(sec, {lane: open, z, n, y, step = 1.7} = {}) {
+    const zc = this.cursorZ, roll = Dice.unit();
+    if (roll < (zc < 600 ? 0.35 : 0.55)) {
+      const row = this.obstacles.filter(o => o.z0 > z - 1.5 && o.z0 < z + 3.5).map(o => o.z0).min() ?? z, last = row - 4, ground = y - 0.9;
+      const s = zc > 1500 && Dice.int([0, 2]) === 0 && abs(open) === World.maxLane;
+      if (s) {
+        const via = 0, a = -open, xs = this.weaveXs({from: a, to: open, via: via}), z0 = last - 11 * 1.7;
+        if (this.weaveFree(xs, {z: z0, y: ground, step: 1.7})) { this.orbWeave(sec, {from: a, to: open, z: z0, y: ground, n: 12, step: 1.7, via: via}); return; }
+      }
+      const z0 = last - 7 * 1.7;
+      for (const a of Dice.shuffled([open - 1, open + 1].filter(l => abs(l) <= World.maxLane))) {
+        const xs = this.weaveXs({from: a, to: open});
+        if (this.weaveFree(xs, {z: z0, y: ground, step: 1.7})) { this.orbWeave(sec, {from: a, to: open, z: z0, y: ground, n: 8, step: 1.7}); return; }
+      }
+    }
+    this.orbLine(sec, {lane: open, z: z, n: n, y: y, step: step});
+  }
+
   low(sec, {lane, z, y} = {}) {
     const o = new Obstacle(ObKind.low, {x: World.x(lane), halfW: 0.85, z0: z - 0.65, z1: z + 0.65, y0: y, y1: y + 1.0});
     this.roofs.append(new Roof({z0: z - 0.65, z1: z + 0.65, y: y + 1.01, xMin: World.x(lane) - 0.85, xMax: World.x(lane) + 0.85, kind: RoofKind.top}));      // land on it, jump off it
-    o.node = this.crates(sec, {at: V3(World.x(lane), y, z), layers: 2}) ?? this.box(sec, this.crateMat, {w: 1.7, h: 1.0, l: 1.3, at: V3(World.x(lane), y + 0.5, z), chamfer: 0.05});
+    o.node = Dice.art(() => this.crates(sec, {at: V3(World.x(lane), y, z), layers: 2}) ?? this.box(sec, this.crateMat, {w: 1.7, h: 1.0, l: 1.3, at: V3(World.x(lane), y + 0.5, z), chamfer: 0.05}));      // (looks: the global dice, GAMEPLAY-10 B1)
     this.obstacles.append(o);
   }
   /// Real wooden crates, two deep, filling the 1.7 × 0.5·layers × 1.3 m a jump is timed to, with the city's own label stencilled on the
@@ -31276,10 +31452,13 @@ class World extends SwiftObject {
   stack(sec, {lane, z, y} = {}) {
     const o = new Obstacle(ObKind.wall, {x: World.x(lane), halfW: 0.85, z0: z - 0.65, z1: z + 0.65, y0: y, y1: y + 2.0});
     this.roofs.append(new Roof({z0: z - 0.65, z1: z + 0.65, y: y + 2.01, xMin: World.x(lane) - 0.85, xMax: World.x(lane) + 0.85, kind: RoofKind.top}));      // a double jump puts him on top
-    const c = this.crates(sec, {at: V3(World.x(lane), y, z), layers: 4}); if (c != null) { o.node = c; this.obstacles.append(o); return; }
-    const b = this.box(sec, this.crateMat, {w: 1.7, h: 1.0, l: 1.3, at: V3(World.x(lane), y + 0.5, z), chamfer: 0.05});
-    const top = new SCNNode({geometry: b.geometry}); top.simdPosition = V3(Dice.float(-0.08, 0.08), 1.0, 0); top.simdEulerAngles = V3(0, Dice.float(-0.25, 0.25), 0); b.addChildNode(top);
-    o.node = b; this.obstacles.append(o);
+    o.node = Dice.art(() => {                                          // (looks: the global dice, GAMEPLAY-10 B1)
+      const c = this.crates(sec, {at: V3(World.x(lane), y, z), layers: 4}); if (c != null) { return c; }
+      const b = this.box(sec, this.crateMat, {w: 1.7, h: 1.0, l: 1.3, at: V3(World.x(lane), y + 0.5, z), chamfer: 0.05});
+      const top = new SCNNode({geometry: b.geometry}); top.simdPosition = V3(Dice.float(-0.08, 0.08), 1.0, 0); top.simdEulerAngles = V3(0, Dice.float(-0.25, 0.25), 0); b.addChildNode(top);
+      return b;
+    });
+    this.obstacles.append(o);
   }
   /// A row of walls that leaves only the lanes in `free` open.
   wallRow(sec, {z, y, free} = {}) {
@@ -32073,7 +32252,7 @@ extend(World, class {
       const lanes = [...Dice.shuffled(all).prefix(Dice.int([1, 2]))];
       for (const l of lanes) { this.peel(sec, {lane: l, z: z.value + Dice.float(-1, 1), y}); }
       const open = all.first_where(x => !lanes.contains(x));
-      if (open != null) { this.orbLine(sec, {lane: open, z: z.value - 3, n: 4, y: y + 0.9}); this.freeLane = open; }
+      if (open != null) { this.orbOpen(sec, {lane: open, z: z.value - 3, n: 4, y: y + 0.9}); this.freeLane = open; }
     } else if (kind === 1) {
       this.duct(sec, {z: z.value, y}); this.orbLine(sec, {lane: this.anyLane(), z: z.value - 4.4, n: 6, y: y + 0.55});
     } else if (kind === 2 && z.value + v * 1.5 + 6 < end) {                // three rows of hurdles: jump, jump, jump
@@ -32258,7 +32437,7 @@ extend(World, class {
     case 1: {                                                             // golden harps in two lanes: take the third
       const open = this.anyLane();
       for (const l of all) { if (!(l !== open)) continue; this.harp(sec, {lane: l, z, y}); }
-      this.orbLine(sec, {lane: open, z: z - 3, n: 4, y: y + 0.9}); this.freeLane = open;
+      this.orbOpen(sec, {lane: open, z: z - 3, n: 4, y: y + 0.9}); this.freeLane = open;
       break;
     }
     case 2: this.cupid(sec, {z, y}); this.orbLine(sec, {lane: this.anyLane(), z: z - 3.4, n: 5, y: y + 0.55}); break;
@@ -32278,7 +32457,7 @@ extend(World, class {
       const lanes = [...Dice.shuffled(all).prefix(Dice.int([1, 2]))], ph = Dice.float(0, 2.2);
       for (const [i, l] of lanes.entries()) { this.geyser(sec, {lane: l, z, y, phase: ph + i * 1.1}); }
       const open = all.first_where(x => !lanes.contains(x));
-      if (open != null) { this.orbLine(sec, {lane: open, z: z - 3, n: 4, y: y + 0.9}); this.freeLane = open; }
+      if (open != null) { this.orbOpen(sec, {lane: open, z: z - 3, n: 4, y: y + 0.9}); this.freeLane = open; }
       break;
     }
     case 1: {                                                             // pools of lava to jump
@@ -32367,14 +32546,14 @@ extend(World, class {
     case 0: {                                                             // his golden statues in two lanes: take the third
       const open = this.anyLane();
       for (const l of all) { if (!(l !== open)) continue; this.statue(sec, {lane: l, z, y}); }
-      this.orbLine(sec, {lane: open, z: z - 3, n: 4, y: y + 0.9}); this.freeLane = open;
+      this.orbOpen(sec, {lane: open, z: z - 3, n: 4, y: y + 0.9}); this.freeLane = open;
       break;
     }
     case 1: {                                                             // paparazzi over a lane or two, flashing in turn
       const lanes = [...Dice.shuffled(all).prefix(Dice.int([1, 2]))], ph = Dice.float(0, 1.8);
       for (const [i, l] of lanes.entries()) { this.paparazzi(sec, {lane: l, z, y, phase: ph + i * 0.9}); }
       const open = all.first_where(x => !lanes.contains(x));
-      if (open != null) { this.orbLine(sec, {lane: open, z: z - 3, n: 4, y: y + 0.9}); this.freeLane = open; }
+      if (open != null) { this.orbOpen(sec, {lane: open, z: z - 3, n: 4, y: y + 0.9}); this.freeLane = open; }
       break;
     }
     case 2: {
@@ -33256,7 +33435,7 @@ extend(World, class {
   fallingNote(sec, {lane, z, y, v} = {}) {
     const x = World.x(lane);
     this.decal(sec, this.targetMat, {w: 1.8, l: 1.8, at: V3(x, y + 0.03, z)});
-    const n = new SCNNode(), black = this.mat(0x0e0c14), rim = this.lit(Art.SG.leds[Dice.int([0, 2])], 1.8);
+    const n = new SCNNode(), black = this.mat(0x0e0c14), rim = this.lit(Art.SG.leds[Dice.art(() => Dice.int([0, 2]))], 1.8);
     const head = new SCNSphere({radius: 0.55}); head.segmentCount = 18; head.materials = [black];
     const hn = new SCNNode({geometry: head}); hn.simdPosition = V3(-0.25, 0.5, 0); hn.simdScale = V3(1.3, 0.9, 0.7); hn.simdEulerAngles = V3(0, 0, 0.35); n.addChildNode(hn);
     const ring = new SCNTorus({ringRadius: 0.56, pipeRadius: 0.04}); ring.materials = [rim]; const rn = new SCNNode({geometry: ring}); rn.simdEulerAngles = V3(PI / 2, 0, 0); hn.addChildNode(rn);
@@ -33705,7 +33884,7 @@ extend(World, class {
     }
     const t = Theme.all[to];
     this.roofs.append(new Roof({z0: z0, z1: z0 + len, y: y, xMin: -half, xMax: half}));
-    this.building(sec, {z0: z0, len: len, y: y, stripeStart: false, stripeEnd: true, bare: true});
+    Dice.art(() => this.building(sec, {z0: z0, len: len, y: y, stripeStart: false, stripeEnd: true, bare: true}));
     for (let k = 0; k < 4; k++) { this.decal(sec, this.floorArrow, {w: 1.5, l: 1.5, at: V3(x, y + 0.02, zd - 5 - k * 3.2)}); }
     this.orbLine(sec, {lane: lane, z: zd - 7, n: 5, y: y + 0.9, step: 2});       // coins lead in
     // The way up to the door is an ordinary stretch of course (his wish): a row or two of the usual obstacles, the last far enough
@@ -33823,7 +34002,7 @@ extend(World, class {
   spawnOne() {
     this.serial += 1;
     const r = this.roofs.count, w = this.walls.count, h = this.hints.count, s = this.sections.count;
-    this.spawnSection();
+    Dice.onCourse(this.serial, () => { this.spawnSection(); });              // GAMEPLAY-10 B1: a SAME RUN lays each stretch from the course's own stream
     for (let i = r; i < this.roofs.count; i++) { this.roofs[i].gen = this.serial; }
     for (let i = w; i < this.walls.count; i++) { this.walls[i].gen = this.serial; }
     for (let i = h; i < this.hints.count; i++) { this.hints[i].gen = this.serial; }
@@ -33928,10 +34107,10 @@ extend(World, class {
     const z0 = edge + gap, y = this.cursorY + dy;
     const len = n === 0 ? 80 : (this.tutorial && n <= 3) ? 38 : Dice.float(34, 50) + v * (1 + 1.4 * smooth(100, 1800, z0 + World.far));      // longer roofs the faster he goes, so there is room for what is on them
     this.roofs.append(new Roof({z0: z0, z1: z0 + len, y: y, xMin: -World.width / 2, xMax: World.width / 2}));
-    this.building(sec, {z0: z0, len: len, y: y, stripeStart: gap > 0, stripeEnd: n >= 3});
+    Dice.art(() => this.building(sec, {z0: z0, len: len, y: y, stripeStart: gap > 0, stripeEnd: n >= 3}));      // (the buildings are looks: the global dice, GAMEPLAY-10 B1)
     const before = this.obstacles.count;      // (#if DEBUG)
     try {
-      { const b = this.bestMark; if (b != null && b > 60 && b < z0 + len) { this.bestFlag(sec, {z: max(b, z0 + 2), y: y}); this.bestMark = null; } }      // his record, marked where it was set
+      { const b = this.bestMark; if (b != null && b > 60 && b < z0 + len) { Dice.art(() => this.bestFlag(sec, {z: max(b, z0 + 2), y: y})); this.bestMark = null; } }      // his record, marked where it was set
       this.populate(sec, {z0: z0, len: len, y: y, v: v, n: n, runway: home ? v * 1.8 : link === 'pad' ? v * 1.3 : (link === 'down' || link === 'bigGap' || link === 'rail' || link === 'wallrun' || n < 9) ? v * 0.85 : v * 0.6});       // more room to land early on
       this.cursorZ = z0 + len; this.cursorY = y; this.count += 1;
       this.city.addChildNode(sec); this.sections.append(new World.Sec({node: sec, zEnd: this.cursorZ}));
@@ -34017,7 +34196,7 @@ extend(World, class {
         const lanes = [...Dice.shuffled(all).prefix(Dice.int([1, 2]))];
         for (const l of lanes) { this.stack(sec, {lane: l, z: z, y: y}); }
         const open = all.filter(e => !lanes.contains(e)).min_by((a, b) => abs(a - this.freeLane) < abs(b - this.freeLane));
-        if (open != null) { this.orbLine(sec, {lane: open, z: z - 2.5, n: 4, y: y + 0.9}); this.freeLane = open; air = false; }      // a lane round them: the next row may come sooner
+        if (open != null) { this.orbOpen(sec, {lane: open, z: z - 2.5, n: 4, y: y + 0.9}); this.freeLane = open; air = false; }      // a lane round them: the next row may come sooner
       } else if (s < (World.moreSpecials ? 0.8 : 0.38) && z0 > 100) {   // this city's own obstacle
         { const b = {value: z}; this.special(sec, {z: b, y: y, v: v, end: end}); z = b.value; }
       } else if (s < (World.moreFresh ? 0.95 : 0.5) && z0 > 60) {       // a sliding gate, an air duct, hurdles, a live panel, a wrecking ball
@@ -34040,7 +34219,7 @@ extend(World, class {
         const open = [free];
         if (Dice.unit() < 0.2 * (1 - hard)) { open.append(free >= m ? free - 1 : free <= -m ? free + 1 : free + (Dice.bool() ? 1 : -1)); }
         this.wallRow(sec, {z: z, y: y, free: open});
-        this.orbLine(sec, {lane: free, z: z - 2.5, n: 4, y: y + 0.9}); this.freeLane = free; air = false;
+        this.orbOpen(sec, {lane: free, z: z - 2.5, n: 4, y: y + 0.9}); this.freeLane = free; air = false;
       } else if (r < 0.68) {                                            // a mixed row: something different in each lane, one left clear (late on, even that one has a hurdle in it)
         air = this.mixedRow(sec, {z: z, y: y, hard: hard});
       } else if (r < 0.78 && hard > 0.12) {                             // a drone sweeping the roof
@@ -34077,7 +34256,7 @@ extend(World, class {
       else if (u < 0.8) { this.low(sec, {lane: l, z: z, y: y}); }
       else { this.hurdle(sec, {lane: l, z: z, y: y}); }
     }
-    this.orbLine(sec, {lane: free, z: z - 3, n: 3, y: y + 0.9}); this.freeLane = free;
+    this.orbOpen(sec, {lane: free, z: z - 3, n: 3, y: y + 0.9}); this.freeLane = free;
     if (hard > 0.45 && Dice.unit() < 0.3 * hard) { this.hurdle(sec, {lane: free, z: z, y: y}); return true; }
     return false;
   }
@@ -35182,6 +35361,39 @@ class LogoView extends View {
   }
 }
 let $logoSweep = null;
+
+/// GAMEPLAY-10 B2: PRACTICE: a city he owns and a start speed. No coins, no score saved, no achievements; R (web) or RESTART starts again at once.
+class PracticePicker extends View {
+  constructor({game, state} = {}) { super(); this.game = game; this.state = state; }
+  get body() {
+    const owned = range(0, Theme.all.count).filter(i => (Shop.canPlay(i) || this.state.ownedCities.contains(i) || i === this.state.theme) && Theme.all[i].place !== Place.lastRun);      // (his, THIS WEEK's, and the one he plays in)
+    const city = owned.contains(this.city) ? this.city : (owned.contains(this.state.theme) ? this.state.theme : owned.first ?? 0);
+    const chip = (text, on) => new Text(text).font(Font.system({size: 13, weight: 'black', design: 'rounded'})).foregroundStyle(on ? ink : Color.white).lineLimit(1)
+      .padding('horizontal', 12).frame({height: 34}).background(on ? new AnyShapeStyle(gold) : new AnyShapeStyle(Color.black.opacity(0.45)), {in: new Capsule()});
+    return new ZStack(() => [
+      Color.black.opacity(0.55).ignoresSafeArea().onTapGesture(() => { this.state.practicePick = false; }),
+      new VStack({spacing: 12}, () => [
+        new Text(T("PRACTICE")).font(display(30)).foregroundStyle(gold),
+        new Text(T("No coins, nothing saved. Speeds in km/h. R restarts.")).font(Font.system({size: 13, weight: 'heavy', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.8)),
+        new ScrollView('horizontal', {showsIndicators: false}, () =>
+          new HStack({spacing: 6}, () => new ForEach(owned, {id: i => i}, i =>
+            new Button({label: () => chip(Theme.all[i].icon + " " + T(Theme.all[i].name), i === city)}, () => { this.city = i; Sound.shared.play(SFX.tap); })
+          )).padding('horizontal', 4)
+        ),
+        new HStack({spacing: 6}, () => new ForEach([0, 1, 2], {id: i => i}, i =>
+          new Button({label: () => chip(T(["START", "CRUISE", "TOP"][i]) + " · " + Int([World.startSpeed, World.cruiseSpeed, World.topSpeed][i] * 3.6), i === this.speed).fixedSize()}, () => { this.speed = i; Sound.shared.play(SFX.tap); })
+        )),
+        new HStack({spacing: 10}, () => [
+          new Button({label: () => new Text(T("CLOSE")).font(display(18)).foregroundStyle(Color.white).frame({width: 110, height: 46}).background(Material.ultraThinMaterial, {in: new Capsule()})}, () => { this.state.practicePick = false; }),
+          new Button({label: () => new Text(T("GO")).font(display(22)).foregroundStyle(ink).frame({width: 150, height: 46}).background(new LinearGradient({colors: [gold, accent], startPoint: 'top', endPoint: 'bottom'}), {in: new Capsule()})}, () => { this.game.startPractice({theme: city, speed: this.speed}); }),
+        ]),
+      ])
+      .padding(20).frame({maxWidth: 520}).background(Color.black.opacity(0.6), {in: new RoundedRectangle({cornerRadius: 26})}).overlay(new RoundedRectangle({cornerRadius: 26}).stroke(gold.opacity(0.5), {lineWidth: 1.5}))
+      .padding('horizontal', 16),
+    ]);
+  }
+}
+State(PracticePicker, { city: () => -1, speed: () => 0 });
 State(LogoView, { letters: () => 0, landed: () => false, wave: () => false, sweep: () => -1, spread: () => 20 });
 
 /// The menu over him (tidied in 1.1: "organize the home screen, more clean"). From the bottom up: a bar of the
@@ -35232,19 +35444,38 @@ class MenuView extends View {
       ])
       .padding('horizontal', 34)
       .transition(AnyTransition.scale.combined({with: AnyTransition.opacity})) : null,
-      new Button({label: () =>
-        new Text(T("TAP TO RUN")).font(display(30)).foregroundStyle(ink).lineLimit(1).minimumScaleFactor(0.6).padding('horizontal', 16)
-          .frame({maxWidth: Infinity}).frame({height: 62})
-          .background(new LinearGradient({colors: [gold, accent], startPoint: 'top', endPoint: 'bottom'}), {in: new Capsule()})
-          .overlay(new Capsule().stroke(Color.white.opacity(0.6), {lineWidth: 2}))
-          .shadow({color: accent.opacity(0.6), radius: this.pulse ? 22 : 8})
-          .scaleEffect(this.pulse ? 1.03 : 0.98)
-      }, () => { this.game.start(); })
+      new HStack({spacing: 8}, () => [
+        new Button({label: () =>
+          new Text(T("TAP TO RUN")).font(display(30)).foregroundStyle(ink).lineLimit(1).minimumScaleFactor(0.6).padding('horizontal', 16)
+            .frame({maxWidth: Infinity}).frame({height: 62})
+            .background(new LinearGradient({colors: [gold, accent], startPoint: 'top', endPoint: 'bottom'}), {in: new Capsule()})
+            .overlay(new Capsule().stroke(Color.white.opacity(0.6), {lineWidth: 2}))
+            .shadow({color: accent.opacity(0.6), radius: this.pulse ? 22 : 8})
+            .scaleEffect(this.pulse ? 1.03 : 0.98)
+        }, () => { this.game.start(); }),
+        new VStack({spacing: 4}, () => [                                          // GAMEPLAY-10 B1/B2: today's course for everyone, and practice
+          new Button({label: () =>
+            new VStack({spacing: 0}, () => [
+              new Text(T("SAME RUN")).font(Font.system({size: 13, weight: 'black', design: 'rounded'})).lineLimit(1).minimumScaleFactor(0.7),
+              new Text(Game.todaySameRun.attempts > 0 ? T("PRACTICE") : T("TODAY")).font(Font.system({size: 9, weight: 'heavy', design: 'rounded'})).opacity(0.75).lineLimit(1),
+            ])
+            .foregroundStyle(Color.white).frame({width: 92, height: 36})
+            .background(Material.ultraThinMaterial, {in: new Capsule()}).overlay(new Capsule().stroke(gold.opacity(0.7), {lineWidth: 1.5}))
+          }, () => { this.game.startSame(); })
+          .buttonStyle(new Press()),
+          new Button({label: () =>
+            new Text(T("PRACTICE")).font(Font.system({size: 11, weight: 'black', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.9)).lineLimit(1).minimumScaleFactor(0.7)
+              .frame({width: 92, height: 22}).background(Color.black.opacity(0.35), {in: new Capsule()})
+          }, () => { Sound.shared.play(SFX.tap); this.state.practicePick = true; })
+          .buttonStyle(new Press()),
+        ]),
+      ])
       .padding('horizontal', 34),
       this.dock(runs).padding('top', BoardArrow.shows({runs: runs}) ? 48 : 0),      // (room for the arrow over RANKS, clear of the run button)
     ])
     .padding('bottom', 12)
     .overlay({alignment: 'top'}, () => new MenuCorners({game: this.game, state: this.state}))      // OPTIONS top left, THE MAKER and SPECIAL THANKS top right (Corners.swift)
+    .overlay(() => this.state.practicePick ? new PracticePicker({game: this.game, state: this.state}).transition(AnyTransition.opacity) : null)      // GAMEPLAY-10 B2
     .onAppear(() => { withAnimation(Animation.easeInOut({duration: 0.8}).repeatForever({autoreverses: true}), () => { this.pulse = true; }); });
   }
 
@@ -35384,6 +35615,11 @@ class HUDView extends View {
               new Capsule().fill(Color.white.opacity(0.22)).frame({width: 92, height: 9})
                 .overlay({alignment: 'leading'}, () => new Capsule().fill(new LinearGradient({colors: [gold, accent], startPoint: 'leading', endPoint: 'trailing'})).frame({width: max(9, 92 * state.flow), height: 9})),
             ]),
+            state.chain >= 2 ?                                          // GAMEPLAY-10 A4: tricks one after another; it cashes in 2.5 s after the last
+              new Text(`${T("CHAIN")} x${state.chain}`).font(display(17)).foregroundStyle(ink)
+                .padding('horizontal', 10).padding('vertical', 2).background(new LinearGradient({colors: [gold, accent], startPoint: 'leading', endPoint: 'trailing'}), {in: new Capsule()})
+                .transition(AnyTransition.scale({scale: 0.5, anchor: 'leading'}).combined({with: AnyTransition.opacity}))
+              : null,
             new ForEach(state.powers, p =>                              // power-ups that are running, each with the time it has left
               new HStack({spacing: 6}, () => [
                 new Text(p.icon).font(Font.system({size: 19})),
@@ -35414,6 +35650,7 @@ class HUDView extends View {
             ])
             .allowsHitTesting(false),
             state.switchLeft !== -2 ? new SwitchButton({left: state.switchLeft, to: state.switchTo, auto: state.switchAuto}, () => { game.pressSwitch(); }) : null,      // a paired city: to its other half
+            state.practiceRun ? new Button({label: () => new Text(T("RESTART")).font(Font.system({size: 11, weight: 'black', design: 'rounded'})).foregroundStyle(Color.white).padding('horizontal', 10).frame({height: 32}).background(Color.black.opacity(0.45), {in: new Capsule()})}, () => { game.restartPractice(); }) : null,      // GAMEPLAY-10 B2
             new Button({label: () => new Image({systemName: "pause.fill"}).font(Font.system({size: 16, weight: 'black'})).foregroundStyle(Color.white).frame({width: 44, height: 44}).background(Color.black.opacity(0.45), {in: new Circle()})}, () => { game.setPaused(true); }),
           ])
           .fixedSize(),
@@ -35466,6 +35703,7 @@ class HUDView extends View {
     .animation(Animation.easeOut({duration: 0.25}), {value: state.rush})
     .animation(Animation.spring({response: 0.3, dampingFraction: 0.7}), {value: state.handsome})
     .animation(Animation.spring({response: 0.25, dampingFraction: 0.6}), {value: state.letters})
+    .animation(Animation.spring({response: 0.25, dampingFraction: 0.6}), {value: state.chain})
     .animation(Animation.easeOut({duration: 0.25}), {value: state.powers})
     .animation(Animation.easeOut({duration: 0.2}), {value: state.danger});
   }
@@ -35499,6 +35737,7 @@ class GameOverView extends View {
         new Text(state.reason.uppercased()).font(Font.system({size: 13, weight: 'heavy', design: 'rounded'})).tracking(3).foregroundStyle(Color.white.opacity(0.8)).multilineTextAlignment('center').padding('horizontal', 20),
         new HStack({spacing: 8}, () => [                                // Fast Mode, and where the run came on its leaderboard
           state.fastRun ? new Label(T("FAST MODE"), {systemImage: "bolt.fill"}).font(Font.system({size: 13, weight: 'black', design: 'rounded'})).foregroundStyle(ink).padding('horizontal', 10).frame({height: 26}).background(new LinearGradient({colors: [hex(0xfff06a), hex(0xff8a1a)], startPoint: 'top', endPoint: 'bottom'}), {in: new Capsule()}) : null,
+          !state.modeLine.isEmpty ? new Text(state.modeLine).font(Font.system({size: 13, weight: 'black', design: 'rounded'})).foregroundStyle(Color.white).lineLimit(1).padding('horizontal', 10).frame({height: 26}).background(Color.black.opacity(0.5), {in: new Capsule()}).overlay(new Capsule().stroke(gold.opacity(0.7), {lineWidth: 1.5})) : null,      // GAMEPLAY-10 B1/B2
           (() => {
             const r = state.boardRank;
             return r != null ? new Text("🏆 " + fmt(T("#%d of your own runs"), r))      /* (it is his own list on this phone: "on the leaderboard" read as the world's) */.font(Font.system({size: 13, weight: 'black', design: 'rounded'})).foregroundStyle(ink).padding('horizontal', 10).frame({height: 26}).background(gold, {in: new Capsule()}) : null;
@@ -35513,6 +35752,11 @@ class GameOverView extends View {
         new Text(state.mood + "  " + T(state.moodLine)).font(Font.system({size: 16, weight: 'heavy', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.9))
           .padding('horizontal', 16).padding('vertical', 8).background(Color.black.opacity(0.5), {in: new Capsule()}),
         new Text(state.resultText).font(display(84)).lineLimit(1).minimumScaleFactor(0.5).padding('horizontal', 20).foregroundStyle(new LinearGradient({colors: [gold, accent], startPoint: 'top', endPoint: 'bottom'})),
+        new VStack({spacing: 2}, () => [                                 // GAMEPLAY-10 A5: the skill of the run, and how it was made
+          new Text(`${T("SKILL")} ${formatted(state.skill)}` + (state.newBestSkill ? "  ·  " + T("BEST!") : "")).font(display(26)).foregroundStyle(state.newBestSkill ? gold : Color.white),
+          new Text(state.skillLine).font(Font.system({size: 13, weight: 'heavy', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.8)).lineLimit(1).minimumScaleFactor(0.7),
+        ])
+        .padding('horizontal', 14).padding('vertical', 6).background(Color.black.opacity(0.4), {in: new RoundedRectangle({cornerRadius: 14})}),
         state.shortBy > 0 ?
           new Text(fmt(T("%d m short of your best"), state.shortBy)).font(Font.system({size: 15, weight: 'heavy', design: 'rounded'})).foregroundStyle(new Color({red: 1, green: 0.55, blue: 0.5}))
           : null,
@@ -40626,6 +40870,7 @@ const $WebKeys = {
       if (top.props?.k === 'fullScreenCover' && s.options && $swLayerStack.length === 1) g.setOptions(false); else top.$dismiss();
       $WebKeys.eat(e); return;
     }
+    if (k === 'KeyR' && g.practiceRun && !s.paused && s.phase !== Phase.menu) { g.restartPractice(); $WebKeys.eat(e); return; }      // GAMEPLAY-10 B2: practice restarts at once
     if (s.paused) { if (esc || k === 'KeyP' || (go && !onButton)) { g.setPaused(false); $WebKeys.eat(e); } return; }
     if (s.phase === Phase.playing || s.phase === Phase.starting) { if ((esc || k === 'KeyP') && s.countdown === 0) { g.setPaused(true); $WebKeys.eat(e); } return; }
     if (s.phase === Phase.over && !onButton) { if (go) { g.start(); $WebKeys.eat(e); } else if (esc) { g.menu(); $WebKeys.eat(e); } return; }
