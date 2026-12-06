@@ -5594,7 +5594,7 @@ class SCNView extends UIView {
   /** Canvas pixels per CSS pixel: the game's 1.1–1.75 "pixels per point" scaled onto the display, capped (see the reference). */
   get $pixelRatio() {
     const dpr = Math.min(globalThis.devicePixelRatio || 1, SCNView.$maxPixelRatio);
-    return dpr * Math.max(0.4, Math.min(1, this.$scale / 1.75));
+    return dpr * Math.max(0.4, Math.min(1, this.$scale / 1.75)) * $SCNAuto.scale;
   }
   setNeedsDisplay() { this.$needsDraw = true; }
   $layout() {
@@ -5711,6 +5711,7 @@ class SCNView extends UIView {
       const d = this.delegate, s = this.$scene;
       if (d && typeof d.renderer === 'function') d.renderer(this, { willRenderScene: s, atTime: t });
       this.$draw(cam, t);
+      if (continuous) $SCNAuto.frame(this, gap);
       if (d && typeof d.renderer === 'function') d.renderer(this, { didRenderScene: s, atTime: t });
       $scnRunHooks(SCNFrame.$after, this, t, dt);
       if (this.showsStatistics) this.$showStats(now);
@@ -5781,6 +5782,40 @@ class SCNView extends UIView {
   $destroy() { $SCNLoop.delete(this); this.scene = null; this.$ro?.disconnect(); this.$renderer?.dispose(); this.$renderer = null; }
 }
 SCNView.$maxPixelRatio = 1.5;
+/** Automatic quality for slow machines (school Chromebooks), on top of the game's own fitToHeat/keepPace: frames are counted two
+ *  seconds at a time while the view draws continuously at 50-60 fps; when more than 30% came late (a gap over 1.5 frames; gaps
+ *  over 250 ms - a city being built - are left out) in two counts running, the picture steps down one level and stays there:
+ *  0 the iPhone look (SCNPost quality 2) · 1 bloom at half size, no depth of field, MSAA 2 · 2 also 85% of the pixels ·
+ *  3 also no post targets and no backdrop blur in the UI · 4 also 70% of the pixels. `?quality=N` starts at level N (0-4);
+ *  `?quality=fixed` keeps the level where it starts. */
+const $SCNAuto = {
+  level: 0, scale: 1, t: 0, n: 0, late: 0, bad: 0, fixed: false, started: false,
+  start() {
+    this.started = true;
+    const q = typeof location !== 'undefined' ? new globalThis.URLSearchParams(location.search).get('quality') : null;
+    if (q === 'fixed') this.fixed = true; else if (q != null && q !== '' && !isNaN(+q)) { this.fixed = true; this.set(Math.max(0, Math.min(4, +q | 0))); }
+  },
+  set(level) {
+    this.level = level;
+    if (typeof SCNPost !== 'undefined') SCNPost.$quality = level === 0 ? 2 : level <= 2 ? 1 : 0;
+    this.scale = level >= 4 ? 0.7 : level >= 2 ? 0.85 : 1;
+    if (typeof SwiftUIKit !== 'undefined') SwiftUIKit.quality = level >= 3 ? 0 : 1;
+  },
+  frame(view, gap) {
+    if (!this.started) this.start();
+    if (this.fixed || this.level >= 4) return;
+    const fps = Math.max(1, Math.min(60, view.preferredFramesPerSecond || 60));
+    if (fps < 50 || gap > 250 || (typeof document !== 'undefined' && document.hidden)) return;
+    this.t += gap; this.n++; if (gap > 1.5 * 1000 / fps) this.late++;
+    if (this.t < 2000) return;
+    const late = this.late / Math.max(1, this.n);
+    this.t = 0; this.n = 0; this.late = 0;
+    this.bad = late > 0.3 ? this.bad + 1 : 0;
+    if (this.bad < 2) return;
+    this.bad = 0; this.set(this.level + 1); view.$sizeDirty = true;
+    console.log(`BR auto quality: ${Math.round(late * 100)}% of frames late, down to level ${this.level}`);
+  },
+};
 const $SCNClear = new THREE.Color();
 const $SCNPrepGeo = { g: null };
 const $SCNPrepared = new Set();
@@ -6876,6 +6911,21 @@ void main() {
   gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
 }`;
 
+/** A bloom measured against SceneKit's (SCNRenderer, wantsHDR, bloomThreshold 1, bloomBlurRadius 12, emission 1.05...4 on black):
+ *  SceneKit blooms only the excess over the threshold, eased as x / (1 + x) (with intensity 0.5 the glow of a bar at 2.0 is 0.22
+ *  at its edge, 0.05 15 px out, 0.01 23 px out), where UnrealBloomPass passes the whole colour above a luminance step and spreads
+ *  it over five levels up to a third of the screen: a white shirt lit to 1.05 glowed 14 times too much. So: SceneKit's bright
+ *  pass, the second and third levels only (radius 0 keeps the factors as set), strength = bloomIntensity × 2 (within ~25% of
+ *  SceneKit 3-23 px out for 1.2...3; a little stronger right at the edge of very bright things). */
+function $scnBloomPass(w, h) {
+  const b = new UnrealBloomPass(new THREE.Vector2(w, h), 1, 0, 1);
+  b.materialHighPassFilter.fragmentShader = `uniform sampler2D tDiffuse; uniform float luminosityThreshold; varying vec2 vUv;
+void main() { vec3 x = max(texture2D(tDiffuse, vUv).rgb - vec3(luminosityThreshold), 0.0); gl_FragColor = vec4(x / (1.0 + x), 1.0); }`;
+  b.materialHighPassFilter.needsUpdate = true;
+  b.compositeMaterial.uniforms.bloomFactors.value = [0, 1.4, 0.12, 0, 0];
+  return b;
+}
+
 // MARK: SCNPost (the seam)
 
 /** SCNPost.render(view) → true when it drew the frame (through its own targets), false when the view should draw directly.
@@ -6913,11 +6963,10 @@ const SCNPost = {
     let bloomTex = null;
     if (bloomI > 0) {
       const scale = Q >= 2 ? 1 : 0.5;
-      if (!SCNPost.bloom) { SCNPost.bloom = new UnrealBloomPass(new THREE.Vector2(w * scale, h * scale), bloomI, 0.4, 1); SCNPost.bloom.$w = w * scale; SCNPost.bloom.$h = h * scale; }
+      if (!SCNPost.bloom) { SCNPost.bloom = $scnBloomPass(w * scale, h * scale); SCNPost.bloom.$w = w * scale; SCNPost.bloom.$h = h * scale; }
       const b = SCNPost.bloom;
       if (b.$w !== w * scale || b.$h !== h * scale) { b.setSize(w * scale, h * scale); b.$w = w * scale; b.$h = h * scale; }
-      b.strength = bloomI / 3;   // UnrealBloomPass adds five blur levels weighing about 3 in all; SceneKit adds one blur × bloomIntensity
-      b.threshold = +(cam.bloomThreshold ?? 1); b.radius = Math.max(0, Math.min(1, (+(cam.bloomBlurRadius ?? 4)) / 30));
+      b.strength = bloomI * 2; b.threshold = +(cam.bloomThreshold ?? 1); b.radius = 0;   // (see $scnBloomPass)
       b.blendMaterial.colorWrite = !!tmat;            // with a technique it is added into the scene picture; else the last pass adds it
       b.render(r, null, src, 0, false);
       if (!tmat) bloomTex = b.renderTargetsHorizontal[0].texture;
@@ -6986,7 +7035,7 @@ const SCNBackground = {
     if (c != null && $scnIsColor(c)) { s3.background = null; r.setClearColor($scnColor(c, SCNBackground.clear), c.a ?? 1); }
     else if (c != null && bg.$tex) {
       const t = bg.$tex(true, true);
-      if (t) { t.mapping = THREE.EquirectangularReflectionMapping; s3.background = t; s3.backgroundIntensity = bg.intensity ?? 1; }
+      if (t) { t.mapping = THREE.EquirectangularReflectionMapping; s3.background = t; s3.backgroundIntensity = bg.intensity ?? 1; s3.backgroundRotation.set(0, Math.PI, 0); }
       else s3.background = null;
       r.setClearColor(0x000000, 1);
     } else {
@@ -7001,7 +7050,9 @@ const SCNBackground = {
     s3.environment = tex;
     if (tex) {
       s3.environmentIntensity = env.intensity ?? 1;
-      const x = env.$xf; s3.environmentRotation.set(0, x ? Math.atan2(x.elements[8], x.elements[0]) : 0, 0);
+      // SceneKit lays a latitude-longitude picture round the scene half a turn from three.js (measured with SCNRenderer: the sun of
+      // sky_belfast_sunset.hdr lights faces looking -z on the phone, +z here without this), so the turn is π plus contentsTransform's.
+      const x = env.$xf; s3.environmentRotation.set(0, Math.PI + (x ? Math.atan2(x.elements[8], x.elements[0]) : 0), 0);
     }
   },
   /** The PMREM texture of an environment (an .hdr URL/path, or a picture), made once per source (the last four kept). */
@@ -39569,6 +39620,98 @@ class NamePrompt extends View {
   }
 }
 State(NamePrompt, { text: () => Profile.name ?? "", photo: () => null, typing: () => false });
+// Web glue: the city tunes are composed in a Web Worker, as the Swift composes them on a background queue (Audio.swift
+// prepareTune / setTune). On the one JS thread Sound.compose blocked a frame for 0.9 s on a fast Mac and 3.6-4.5 s at a school
+// Chromebook's speed (CPU throttle 4) every time a door to a new city came in sight. The worker runs the very same translated
+// functions (compose, tone, noise, osc: their source text) over a few stand-ins for the runtime helpers they use; the samples
+// come back as two Float32Arrays and become an AVAudioPCMBuffer here. If a worker cannot be made, the old synchronous path runs.
+
+const $tuneWorker = {
+  w: null, failed: false, next: 1, waiting: new Map(),
+  make() {
+    if (this.w || this.failed) return this.w;
+    try {
+      const P = Sound.prototype, src = f => { const s = f.toString(); return s.startsWith('function') ? s : 'function ' + s; };
+      const places = {}; for (const p of Place.allCases) places[p.case] = { rawValue: p.rawValue };
+      const code = `"use strict";
+const PI = Math.PI; const { min, max, abs, sqrt, pow, sin, cos, exp, log, floor, ceil, trunc, sign } = Math;
+const DEBUG = false; const NSLog = () => {};
+function Int(x) { return Math.trunc(+x); }
+${tail.toString()}
+const Float = { random: (a, b) => a + Math.random() * (b - a) }, Double = Float, CGFloat = Float;
+const def = (o, k, get) => Object.defineProperty(o, k, { get, configurable: true });
+def(Array.prototype, 'count', function () { return this.length; }); def(Array.prototype, 'first', function () { return this[0]; });
+def(Array.prototype, 'isEmpty', function () { return this.length === 0; });
+Array.prototype.append = function (x) { this.push(x); }; Array.prototype.append_contentsOf = function (b) { for (const x of b) this.push(x); };
+Array.prototype.enumerated = function () { return this.map((x, i) => [i, x]); };
+Array.repeating = (v, n) => { const a = new Array(n); for (let i = 0; i < n; i++) a[i] = Array.isArray(v) ? v.slice() : v; return a; };
+def(String.prototype, 'count', function () { return [...this].length; }); def(String.prototype, 'first', function () { for (const c of this) return c; });
+def(String.prototype, 'isEmpty', function () { return this.length === 0; });
+String.prototype.lowercased = function () { return this.toLowerCase(); }; String.prototype.uppercased = function () { return this.toUpperCase(); };
+String.prototype.enumerated = function () { return [...this].map((c, i) => [i, c]); };
+def(String.prototype, 'isUppercase', function () { return this.toUpperCase() === String(this) && this.toLowerCase() !== String(this); });
+def(String.prototype, 'wholeNumberValue', function () { return /^\\d$/.test(this) ? +this : null; });
+const Place = ${JSON.stringify(places)};
+const Sound = { songBPM: ${JSON.stringify(Sound.songBPM)}, Wave: { sine: 'sine', square: 'square', saw: 'saw', tri: 'tri' } };
+const AVAudioFrameCount = x => x;
+class AVAudioPCMBuffer { constructor(o) { this.frameLength = 0; this.floatChannelData = [new Float32Array(o.frameCapacity), new Float32Array(o.frameCapacity)]; } }
+const S = { sr: ${JSON.stringify(Sound.shared?.sr ?? 44100)}, format: null };
+S.osc = ${src(P.osc)}; S.tone = ${src(P.tone)}; S.noise = ${src(P.noise)}; S.compose = ${src(P.compose)};
+onmessage = e => { const { id, city } = e.data;
+  try { const b = S.compose(city), [l, r] = b.floatChannelData; postMessage({ id, l, r }, [l.buffer, r.buffer]); }
+  catch (err) { postMessage({ id, error: String(err && err.stack || err) }); } };`;
+      const url = globalThis.URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+      this.w = new Worker(url);
+      this.w.onmessage = e => { const j = this.waiting.get(e.data.id); this.waiting.delete(e.data.id); if (j) e.data.error ? j.reject(new Error(e.data.error)) : j.resolve(e.data); };
+      this.w.onerror = e => { console.warn('BR tune worker failed, composing on the main thread:', e.message); this.failed = true; this.w = null; for (const j of this.waiting.values()) j.reject(e); this.waiting.clear(); };
+    } catch (e) { console.warn('BR tune worker unavailable:', e); this.failed = true; this.w = null; }
+    return this.w;
+  },
+  /** compose(sound, city) → Promise<AVAudioPCMBuffer> (off the main thread; on the main thread if no worker). */
+  compose(sound, city) {
+    const w = this.make();
+    if (!w) return Promise.resolve().then(() => sound.compose(city));
+    const id = this.next++;
+    return new Promise((resolve, reject) => { this.waiting.set(id, { resolve, reject }); w.postMessage({ id, city }); })
+      .then(({ l, r }) => { const out = new AVAudioPCMBuffer({ pcmFormat: sound.format, frameCapacity: AVAudioFrameCount(l.length) }); out.frameLength = AVAudioFrameCount(l.length); out.floatChannelData[0].set(l); out.floatChannelData[1].set(r); return out; },
+        e => { console.warn('BR tune worker:', e.message); return sound.compose(city); });
+  },
+};
+
+// Audio.swift prepareTune / setTune, with the composing done by $tuneWorker (same bookkeeping as the translation in Audio.2.js);
+// they replace the translated pair (assigned, not extend()ed, which would warn that they are defined twice).
+Object.assign(Sound.prototype, {
+  prepareTune(i) {
+    this.lock.lock(); const have = this.tunes.get(i) != null; this.lock.unlock();
+    if (have || this.$composing?.has(i)) return;
+    (this.$composing ??= new Map()).set(i, $tuneWorker.compose(this, i).then(loop => {
+      this.$composing.delete(i);
+      this.lock.lock(); if (this.tunes.count >= 3) { for (const k of [...this.tunes.keys()]) { if (!(k !== this.tuneWanted && k !== i)) continue; this.tunes.delete(k); if (this.tunes.count < 3) break; } } this.tunes.set(i, loop); this.lock.unlock();
+      return loop;
+    }));
+  },
+  setTune(i) {
+    if (i === this.tuneWanted) return;
+    this.tuneWanted = i;
+    this.lock.lock(); const have = this.tunes.get(i); this.lock.unlock();
+    const t0 = CFAbsoluteTimeGetCurrent();
+    const got = have != null ? Promise.resolve(have) : this.$composing?.get(i) ?? $tuneWorker.compose(this, i).then(loop => {
+      NSLog("BR compose %d took %.0f ms (worker)", i, (CFAbsoluteTimeGetCurrent() - t0) * 1000);
+      this.lock.lock(); if (this.tunes.count >= 3) { for (const k of [...this.tunes.keys()]) { if (!(k !== this.tuneWanted)) continue; this.tunes.delete(k); if (this.tunes.count < 3) break; } } this.tunes.set(i, loop); this.lock.unlock();
+      return loop;
+    });
+    got.then(loop => {
+      if (!(this.tuneWanted === i && loop != null)) return;
+      this.musicBuffer = loop;
+      if (!(this.ready && !this.held)) return;                          // otherwise it starts with everything else, in wake()
+      if (!this.playable(this.music)) return this.again();
+      this.music.stop(); this.music.scheduleBuffer(loop, {at: null, options: 'loops'});
+      if (!this.playable(this.music)) return this.again();
+      const music = this.music;
+      if (!objcTry(() => { music.play(); })) { this.again(); }
+    });
+  },
+});
 // Web boot (Bruce Run web port): runs after every compat, game and view file has been declared (this file is last in the bundle).
 // 1. checks WebGL 2; 2. loads the asset manifest and the fonts; 3. preloads the boot group (his face and body model, the first
 // photos: see docs/ASSETS.md); 4. waits for the first click or key, which browsers require before they allow sound;
