@@ -274,7 +274,7 @@ $def(Array.prototype, {
   get first() { return this[0]; },
   get last() { return this[this.length - 1]; },
   append(x) { this.push(x); },
-  append_contentsOf(b) { for (const x of b) this.push(x); },
+  append_contentsOf(b) { if (Array.isArray(b)) { for (let i = 0, n = b.length; i < n; i++) this.push(b[i]); return; } for (const x of b) this.push(x); },      // (round 11: indexed for arrays, the hot case: a city's merged vertices)
   contains(x) { if (typeof x !== 'object' || x === null) return this.includes(x); for (const e of this) if (eq(e, x)) return true; return false; },
   contains_where(f) { return this.some(f); },
   allSatisfy(f) { return this.every(f); },
@@ -320,7 +320,8 @@ $def(Array.prototype, {
   reserveCapacity() {},
   copy() { return this.slice(); },
 });
-Array.repeating = (v, n) => { const a = new Array(n); for (let i = 0; i < n; i++) a[i] = (v instanceof Struct ? v.copy() : Array.isArray(v) ? v.slice() : v); return a; };
+Array.repeating = (v, n) => { if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return new Array(n).fill(v);      // (round 11: plain values filled at once - pixel buffers of a million)
+  const a = new Array(n); for (let i = 0; i < n; i++) a[i] = (v instanceof Struct ? v.copy() : Array.isArray(v) ? v.slice() : v); return a; };
 
 $def(String.prototype, {
   get count() { let n = 0; for (const _ of this) n++; return n; },
@@ -1458,6 +1459,7 @@ const $bgSteps = (steps, done, budget = 6) => {
     const t0 = performance.now();
     while (i < steps.length) { const f = steps[i++]; try { out.push(f()); } catch (e) { console.error(e); out.push(undefined); } if (performance.now() - t0 > budget) break; }
     if (i < steps.length) { $bgSlot(slot); return; }
+    if (i > 0 && !slot.$fin && performance.now() - t0 > budget) { slot.$fin = true; $bgSlot(slot); return; }      // (round 11: a slot already past its budget hands `done` to the next one: a city's last piece and its prepare() were one long task)
     try { done(out); } catch (e) { console.error(e); }
   };
   $bgSlot(slot);
@@ -2125,10 +2127,11 @@ const $rawGet = {
   CGFloat: (v, o) => v.getFloat64(o, true), UInt8: (v, o) => v.getUint8(o), Int8: (v, o) => v.getInt8(o), UInt16: (v, o) => v.getUint16(o, true), Int16: (v, o) => v.getInt16(o, true),
   UInt32: (v, o) => v.getUint32(o, true), Int32: (v, o) => v.getInt32(o, true), Int: (v, o) => Number(v.getBigInt64(o, true)), UInt64: (v, o) => v.getBigUint64(o, true), Int64: (v, o) => v.getBigInt64(o, true),
 };
-function $rawView(u8) { return u8.$dv || Object.defineProperty(u8, '$dv', { value: new DataView(u8.buffer, u8.byteOffset, u8.byteLength) }).$dv; }
+let $rawLastU8 = null, $rawLastDV = null;      // (round 11: the last buffer's view kept at hand - reads come in long runs from one buffer - instead of a property looked up on the typed array every read)
+function $rawView(u8) { if (u8 === $rawLastU8) return $rawLastDV; $rawLastU8 = u8; return $rawLastDV = u8.$dv || Object.defineProperty(u8, '$dv', { value: new DataView(u8.buffer, u8.byteOffset, u8.byteLength) }).$dv; }
 for (const T of [Uint8Array]) {
   if (!Object.getOwnPropertyDescriptor(T.prototype, 'count')) Object.defineProperty(T.prototype, 'count', { get() { return this.length; }, configurable: true });
-  Object.defineProperty(T.prototype, 'load', { configurable: true, writable: true, value(o = {}) { const get = $rawGet[typeof o.as === 'string' ? o.as : o.as?.name]; if (!get) throw new Error('load: unknown type ' + o.as); return get($rawView(this), o.fromByteOffset ?? 0); } });
+  Object.defineProperty(T.prototype, 'load', { configurable: true, writable: true, value(o = {}) { const a = o.as; if (a === 'Float') return $rawView(this).getFloat32(o.fromByteOffset ?? 0, true); const get = $rawGet[typeof a === 'string' ? a : a?.name]; if (!get) throw new Error('load: unknown type ' + a); return get($rawView(this), o.fromByteOffset ?? 0); } });
   Object.defineProperty(T.prototype, 'loadUnaligned', { configurable: true, writable: true, value(o = {}) { return this.load(o); } });
   Object.defineProperty(T.prototype, 'baseAddress', { configurable: true, get() { return this; } });
 }
@@ -2955,6 +2958,9 @@ class CGContext {
   $push() {
     const a = this.$arr(); if (!a || !this.$fmt) return;
     const { gray, info, bpp, bpr } = this.$fmt, w = this.width, h = this.height, img = this.$g.createImageData(w, h), p = img.data;
+    // (round 11: the two common formats in tight loops, same bytes: grey, and RGBX / RGBA not premultiplied)
+    if (gray) { for (let y = 0; y < h; y++) { let s = y * bpr, d = y * w * 4; for (let x = 0; x < w; x++, s++, d += 4) { const v = a[s] | 0; p[d] = v; p[d + 1] = v; p[d + 2] = v; p[d + 3] = 255; } } this.$g.putImageData(img, 0, 0); return; }
+    if (info !== 'premultipliedLast' && info !== 'last' && bpp === 4) { for (let y = 0; y < h; y++) { let s = y * bpr, d = y * w * 4; for (let x = 0; x < w; x++, s += 4, d += 4) { p[d] = a[s]; p[d + 1] = a[s + 1]; p[d + 2] = a[s + 2]; p[d + 3] = 255; } } this.$g.putImageData(img, 0, 0); return; }
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
       const s = y * bpr + x * bpp, d = (y * w + x) * 4;
       if (gray) { const v = a[s] | 0; p[d] = p[d + 1] = p[d + 2] = v; p[d + 3] = 255; continue; }
@@ -2970,6 +2976,7 @@ class CGContext {
     if (!target) return;
     const { gray, info, bpp, bpr } = this.$fmt ?? { gray: false, info: 'premultipliedLast', bpp: 4, bpr: this.width * 4 }, w = this.width, h = this.height;
     const p = this.$g.getImageData(0, 0, w, h).data;
+    if (gray) { for (let y = 0; y < h; y++) { let s = y * w * 4, d = y * bpr; for (let x = 0; x < w; x++, s += 4, d++) target[d] = Math.round(0.299 * p[s] + 0.587 * p[s + 1] + 0.114 * p[s + 2]); } return; }      // (round 11: grey in a tight loop, same values)
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
       const s = (y * w + x) * 4, d = y * bpr + x * bpp;
       if (gray) { target[d] = Math.round(0.299 * p[s] + 0.587 * p[s + 1] + 0.114 * p[s + 2]); continue; }
@@ -7178,7 +7185,7 @@ void main() {
 }`;
 
 function $scnPsInst(ps, node) {
-  return { ps, node, n: 0, cap: 0, t: 0, acc: 0, warm: false, mesh: null, geo: null, attrs: null,
+  return { ps, node, n: 0, cap: 0, t: 0, acc: 0, warm: false, idle: 0, mesh: null, geo: null, attrs: null,
     pos: null, vel: null, age: null, life: null, size: null, ang: null, angV: null, col: null, oS: null, oC: null };
 }
 function $scnPsDrop(i) {
@@ -7221,7 +7228,7 @@ function $scnPsUpdate(view, time, dt) {
   if (!$SCNPS.m) { $SCNPS.m = new THREE.Matrix4(); $SCNPS.v = new THREE.Vector3(); }
   for (const ps of $SCNPS.insts) for (const i of ps.$insts.values()) {
     const w = $scnPsWhere(i.node);
-    if (!w || w.root !== s3) { if (!w && i.mesh && i.mesh.parent) i.mesh.removeFromParent(); continue; }
+    if (!w || w.root !== s3) { if (!w) { if (i.mesh) { $scnPsDrop(i); i.warm = false; } } else if (i.mesh && i.mesh.parent) i.mesh.removeFromParent(); continue; }      // (round 11: a node no longer realized - its city gone - gives back its particle geometry, which was only taken out of the scene and stayed on the GPU; a detached one's mesh leaves the scene)
     if (!w.vis) { if (i.mesh) i.mesh.visible = false; continue; }
     if (!i.warm) { i.warm = true; const wu = ps.warmupDuration; if (wu > 0) for (let s = 0; s < wu; s += 1 / 30) $scnPsStep(i, 1 / 30, w); }
     $scnPsStep(i, dt * (ps.speedFactor ?? 1), w);
@@ -7360,7 +7367,8 @@ function $scnRgbToHsv(r, g, b) {
 }
 function $scnPsDraw(i, w, s3) {
   const ps = i.ps;
-  if (!i.n) { if (i.mesh) i.mesh.visible = false; return; }
+  if (!i.n) { if (i.mesh) { i.mesh.visible = false; if (++i.idle > 600) $scnPsDrop(i); } return; }      // (round 11: ten seconds with nothing alive - a spent burst - gives its GPU geometry back; the next birth makes it again)
+  i.idle = 0;
   const parent = ps.isLocal ? w.o : s3;
   if (i.mesh.parent !== parent) parent.add(i.mesh);
   i.mesh.material = ps.$material(); i.mesh.visible = true;
@@ -7649,6 +7657,9 @@ const SCNBackground = {
     return rt.texture;
   },
   blackRT: null,
+  /** Web-only (round 11): makes the PMREM of an environment the game is about to set (Game.warm), between frames, so the frame that
+   *  shows it only looks it up. Same cache as sync uses (the last four). */
+  $ahead(view, c) { const r = view?.$renderer; if (!r || c == null) return; try { SCNBackground.$env(r, c); } catch (e) { $scnLogOnce(e); } },
   /** The PMREM texture of an environment (an .hdr URL/path, or a picture), made once per source (the last four kept). */
   $env(r, c) {
     if (SCNBackground.pmremFor !== r) { SCNBackground.pmrem?.dispose(); SCNBackground.pmrem = new THREE.PMREMGenerator(r); SCNBackground.pmremFor = r;
@@ -18026,6 +18037,7 @@ extend(Game, class {
         () => { marks = this.buildLandmarks(t.place); },
         () => { props = Models.used({by: t.place}).compactMap(x => Models.node(x)); },
         () => { sky = Game.skyline(t.place); mats.append(sky); },
+        () => { SCNBackground.$ahead(this.view, t.place === Place.starryNight ? Art.starryLight() : (t.place === Place.lineCity || t.place.world) ? Art.worldLight(t.place) : t.place === Place.codeCity ? Art.codeLight() : Art.realFile(t.sky.file) != null ? Art.light(t.sky.file) : null); },      // (web, round 11: its lighting environment filtered ahead, as light() in switchTo will set it: was made inside the switch frame)
         () => { mats.append_contentsOf(Art.decodingAhead({for: to}, () => Game.look(t))); },
         () => { if (Theme.partner(to) === Theme.index) { const here = Theme.current; mats.append_contentsOf(Art.decodingAhead({for: here.place.rawValue}, () => Game.look(here))); } },      // the half he is in, too: so the way back decodes nothing either
       ], () => this.$warmed(to, t, mats, city, marks, props, sky));
@@ -27512,10 +27524,11 @@ extend(SCNNode, class {
       const n = s.vectorCount, c = s.componentsPerVector, stride_ = s.dataStride, off = s.dataOffset;
       let out = Array.repeating(0, n * comps);
       s.data.withUnsafeBytes(raw => {
-        for (let v = 0; v < n; v++) { for (let k = 0; k < min(c, comps); k++) {
-          const at = off + v * stride_ + k * s.bytesPerComponent;
-          if (!(at + s.bytesPerComponent <= raw.count)) continue;
-          out[v * comps + k] = s.bytesPerComponent === 4 ? raw.loadUnaligned({fromByteOffset: at, as: 'Float'}) : raw.loadUnaligned({fromByteOffset: at, as: 'Double'});
+        const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength), bpc = s.bytesPerComponent, kc = min(c, comps), len = raw.length;      // (web, round 11: the same little-endian reads, straight from a view)
+        for (let v = 0; v < n; v++) { for (let k = 0; k < kc; k++) {
+          const at = off + v * stride_ + k * bpc;
+          if (!(at + bpc <= len)) continue;
+          out[v * comps + k] = bpc === 4 ? dv.getFloat32(at, true) : dv.getFloat64(at, true);
         } }
       });
       return out;
@@ -27553,15 +27566,21 @@ extend(SCNNode, class {
       const normals = ns != null ? readVectors(ns, 3) : null, coords = ts != null ? readVectors(ts, 2) : null;
       const colours = cs0 != null ? readVectors(cs0, 4) : null;
       if (colours != null && !anyColour) { anyColour = true; col = Array.repeating(1, div(pos.count, 3) * 4); }      // (the pieces before had none: white)
+      // (web, round 11: the same sums as m * (p, 1), simd_normalize(nm * n) and the colour rules, written out without a vector made per vertex)
+      const me = m.elements, ne = nm.elements, cs = source('color'), cpv = cs?.componentsPerVector;
       for (let v = 0; v < count; v++) {
-        const q = m.mul(V4(p[v * 3], p[v * 3 + 1], p[v * 3 + 2], 1)); pos.append_contentsOf([q.x, q.y, q.z]);
-        if (normals != null && normals.count >= (v + 1) * 3) { const w = simd_normalize(nm.mul(V3(normals[v * 3], normals[v * 3 + 1], normals[v * 3 + 2]))); nor.append_contentsOf([w.x, w.y, w.z]); } else { nor.append_contentsOf([0, 1, 0]); }
-        if (coords != null && coords.count >= (v + 1) * 2) { uv.append_contentsOf([coords[v * 2], coords[v * 2 + 1]]); } else { uv.append_contentsOf([0, 0]); }
+        const x = p[v * 3], y = p[v * 3 + 1], z = p[v * 3 + 2];
+        pos.push(me[0] * x + me[4] * y + me[8] * z + me[12] * 1, me[1] * x + me[5] * y + me[9] * z + me[13] * 1, me[2] * x + me[6] * y + me[10] * z + me[14] * 1);
+        if (normals != null && normals.count >= (v + 1) * 3) {
+          const a = normals[v * 3], b = normals[v * 3 + 1], c = normals[v * 3 + 2];
+          const X = ne[0] * a + ne[3] * b + ne[6] * c, Y = ne[1] * a + ne[4] * b + ne[7] * c, Z = ne[2] * a + ne[5] * b + ne[8] * c, l = Math.sqrt(X * X + Y * Y + Z * Z);
+          nor.push(X / l, Y / l, Z / l);
+        } else { nor.push(0, 1, 0); }
+        if (coords != null && coords.count >= (v + 1) * 2) { uv.push(coords[v * 2], coords[v * 2 + 1]); } else { uv.push(0, 0); }
         if (anyColour) {
-          const cs = source('color');
-          if (colours != null && colours.count >= (v + 1) * 4 && source('color')?.componentsPerVector === 4) { col.append_contentsOf(colours.slice(v * 4, v * 4 + 4)); }
-          else if (colours != null && cs != null && cs.componentsPerVector === 3) { col.append_contentsOf([colours[v * 4], colours[v * 4 + 1], colours[v * 4 + 2], 1]); }
-          else { col.append_contentsOf([1, 1, 1, 1]); }
+          if (colours != null && colours.count >= (v + 1) * 4 && cpv === 4) { col.push(colours[v * 4], colours[v * 4 + 1], colours[v * 4 + 2], colours[v * 4 + 3]); }
+          else if (colours != null && cs != null && cpv === 3) { col.push(colours[v * 4], colours[v * 4 + 1], colours[v * 4 + 2], 1); }
+          else { col.push(1, 1, 1, 1); }
         }
       }
       const mats = g.materials.isEmpty ? [new SCNMaterial()] : g.materials;
@@ -27571,9 +27590,10 @@ extend(SCNNode, class {
         let idx = []; idx.reserveCapacity(e.primitiveCount * 3);
         e.data.withUnsafeBytes(raw => {
           const n = min(e.primitiveCount * 3, div(raw.count, e.bytesPerIndex));
+          const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength), bpi = e.bytesPerIndex;      // (web, round 11: the same little-endian reads, straight from a view)
           for (let i = 0; i < n; i++) {
-            const v = e.bytesPerIndex === 1 ? Int(raw.load({fromByteOffset: i, as: 'UInt8'})) : e.bytesPerIndex === 2 ? Int(raw.loadUnaligned({fromByteOffset: i * 2, as: 'UInt16'})) : raw.loadUnaligned({fromByteOffset: i * 4, as: 'UInt32'});
-            idx.append(base + v);
+            const v = bpi === 1 ? dv.getUint8(i) : bpi === 2 ? dv.getUint16(i * 2, true) : dv.getUint32(i * 4, true);
+            idx.push(base + v);
           }
         });
         const mat = mats[k % mats.count], key = new ObjectIdentifier(mat);
