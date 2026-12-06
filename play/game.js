@@ -2033,7 +2033,8 @@ class CKError extends Error {
 CKError.Code = Object.freeze(Object.fromEntries(['internalError', 'partialFailure', 'networkUnavailable', 'networkFailure', 'badContainer', 'serviceUnavailable',
   'requestRateLimited', 'missingEntitlement', 'notAuthenticated', 'permissionFailure', 'unknownItem', 'invalidArguments', 'serverRecordChanged',
   'zoneBusy', 'operationCancelled', 'quotaExceeded', 'accountTemporarilyUnavailable'].map(c => [c, c])));
-const $ckNo = () => Promise.reject(new CKError('notAuthenticated'));
+// no CloudKit on the web: every call fails as an unconfigured container, so the game shows its "isn't open yet" state (notAuthenticated would ask to sign in to iCloud in the phone's Settings)
+const $ckNo = () => Promise.reject(new CKError('badContainer'));
 class CKContainer {
   constructor(o = {}) { checkKeys(o, ['identifier'], 'CKContainer'); this.containerIdentifier = o.identifier ?? null; Object.freeze(this); }
   static default() { return new CKContainer(); }
@@ -5774,8 +5775,15 @@ class SCNView extends UIView {
     if (!r || !this.$scene3) { if (sync) { finish(true); return true; } setTimeout(() => finish(true), 0); return true; }
     group.updateMatrixWorld(true);
     const cam = this.$syncCamera();
-    if (sync) { try { r.compile(group, cam, this.$scene3); } catch (e) { $scnLogOnce(e); } finish(true); return true; }
-    r.compileAsync(group, cam, this.$scene3).then(() => finish(true), e => { $scnLogOnce(e); finish(false); });
+    // compiled for the target the frame is drawn into (SCNPost always draws through one): compiled for the canvas they would be
+    // compiled again at first sight (the output colour space is part of every shader's key)
+    const was = r.getRenderTarget(), into = typeof SCNPost !== 'undefined' ? SCNPost.$sceneTarget(this) : null;
+    r.setRenderTarget(into);
+    if (sync) { try { r.compile(group, cam, this.$scene3); } catch (e) { $scnLogOnce(e); } r.setRenderTarget(was); $SCNTexQueue.add(r, group); finish(true); return true; }
+    const pr = r.compileAsync(group, cam, this.$scene3);      // (its compile() runs now, under this target; then it waits for the programs)
+    r.setRenderTarget(was);
+    $SCNTexQueue.add(r, group);
+    pr.then(() => finish(true), e => { $scnLogOnce(e); finish(false); });
     return true;
   }
   /** Lets go of the renderer and the scene's GPU resources. */
@@ -5818,6 +5826,27 @@ const $SCNAuto = {
 };
 const $SCNClear = new THREE.Color();
 const $SCNPrepGeo = { g: null };
+/** Textures of prepared objects, uploaded to the GPU a few per frame after rendering (about 4 ms a frame), so the first frame that
+ *  shows a new city does not upload all its 2048 px pictures at once (0.3-0.5 s at a door on a Chromebook). */
+const $SCNTexQueue = {
+  list: [], seen: new WeakSet(), r: null,
+  KEYS: ['map', 'emissiveMap', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'alphaMap', 'lightMap', 'bumpMap', 'specularMap', 'clearcoatMap'],
+  add(r, root) {
+    this.r = r;
+    root.traverse(o => { const ms = o.material ? (Array.isArray(o.material) ? o.material : [o.material]) : null; if (!ms) return;
+      for (const m of ms) for (const k of this.KEYS) { const t = m[k]; if (t && t.isTexture && !t.isRenderTargetTexture && !this.seen.has(t)) { this.seen.add(t); this.list.push(t); } }
+      for (const u of Object.values(ms[0].uniforms ?? {})) { const t = u?.value; if (t && t.isTexture && !t.isRenderTargetTexture && !this.seen.has(t)) { this.seen.add(t); this.list.push(t); } } });
+  },
+  step() {
+    if (!this.list.length || !this.r) return;
+    const t0 = performance.now();
+    while (this.list.length && performance.now() - t0 < 4) {
+      const t = this.list.shift(); this.seen.delete(t);
+      const img = t.image; if (!img || (img.complete === false) || (img.width === 0)) continue;      // (not arrived: uploaded when first drawn)
+      try { this.r.initTexture(t); } catch (e) { $scnLogOnce(e); }
+    }
+  },
+};
 const $SCNPrepared = new Set();
 
 // MARK: the loop
@@ -5829,6 +5858,7 @@ const $SCNLoop = {
   tick(now) {
     const L = $SCNLoop;
     for (const v of L.views) { try { v.$tick(now); } catch (e) { $scnLogOnce(e); } }
+    $SCNTexQueue.step();
     if (now - L.sweepAt > 5000) {   // prepared nodes never added to a scene are let go after 30 s
       L.sweepAt = now;
       for (const n of $SCNPrepared) { if (n.$obj === null || n.$parent || n.$prepAt === 0) { $SCNPrepared.delete(n); continue; } if (now - n.$prepAt > 30000) { $scnUnrealize(n); $SCNPrepared.delete(n); } }
@@ -6933,6 +6963,13 @@ void main() { vec3 x = max(texture2D(tDiffuse, vUv).rgb - vec3(luminosityThresho
  *  0 no render targets at all unless a technique (Thermal/Comic) is on; saturation/contrast/exposure then become a CSS filter. */
 const SCNPost = {
   $quality: 2,
+  /** The target the scene is drawn into (for compiling shaders ahead with the right output colour space): made at the view's size. */
+  $sceneTarget(view) {
+    const r = view.$renderer; if (!r) return null;
+    r.getDrawingBufferSize(SCNPost.size);
+    SCNPost.$targets(Math.max(1, SCNPost.size.x | 0), Math.max(1, SCNPost.size.y | 0), SCNPost.A ? SCNPost.A.samples : view.antialiasingMode === 'none' ? 0 : SCNPost.$quality >= 2 ? 4 : 2, false);
+    return SCNPost.A;
+  },
   $techniqueSRGB: true,       // a technique sees display (sRGB-encoded) colours and its output is shown as is, as on the phone (Comic's inks are display colours); false: linear
   A: null, B: null, bloom: null, final: null, size: new THREE.Vector2(), css: '', lastT: 0,
   render(view) {
@@ -6946,11 +6983,9 @@ const SCNPost = {
     const dof = Q >= 2 && !!cam?.wantsDepthOfField;
     const grading = Math.abs(sat - 1) > 1e-3 || Math.abs(contrast) > 1e-3 || vig > 1e-3 || Math.abs(exposure) > 1e-3 || fringe > 1e-3;
     const canvas = view.$canvas;
-    if (!tmat && (Q === 0 || (bloomI <= 0 && !grading && !dof))) {
-      const f = Q === 0 && grading ? `saturate(${sat.toFixed(3)}) contrast(${(1 + contrast).toFixed(3)}) brightness(${Math.pow(2, exposure).toFixed(3)})` : '';
-      if (canvas && SCNPost.css !== f) { canvas.style.filter = f; SCNPost.css = f; }
-      return false;
-    }
+    // Always through the render target, even with nothing to add: three.js keys every compiled shader on its output colour space
+    // (linear into a target, sRGB onto the canvas), so switching between drawing direct and through the target - a city without
+    // bloom, a quality step - recompiled every lit material (1-3 s hitches on a Chromebook). The one extra full-screen pass is cheap.
     if (canvas && SCNPost.css) { canvas.style.filter = ''; SCNPost.css = ''; }
     r.getDrawingBufferSize(SCNPost.size);
     const w = Math.max(1, SCNPost.size.x | 0), h = Math.max(1, SCNPost.size.y | 0);
@@ -7057,7 +7092,10 @@ const SCNBackground = {
   },
   /** The PMREM texture of an environment (an .hdr URL/path, or a picture), made once per source (the last four kept). */
   $env(r, c) {
-    if (SCNBackground.pmremFor !== r) { SCNBackground.pmrem?.dispose(); SCNBackground.pmrem = new THREE.PMREMGenerator(r); SCNBackground.pmremFor = r; for (const e of SCNBackground.envs.values()) e.rt?.dispose(); SCNBackground.envs.clear(); }
+    if (SCNBackground.pmremFor !== r) { SCNBackground.pmrem?.dispose(); SCNBackground.pmrem = new THREE.PMREMGenerator(r); SCNBackground.pmremFor = r;
+      // every environment at one cube size (64, what a 256 px-wide .hdr gives: most of the game's): the size is part of every lit shader's key, so a city whose
+      // .hdr is 512 px wide (cube 128) recompiled all its materials at the door (0.2-3 s on a Chromebook). (three r170 private API)
+      SCNBackground.pmrem._setSize = function () { this._lodMax = 6; this._cubeSize = 64; }; for (const e of SCNBackground.envs.values()) e.rt?.dispose(); SCNBackground.envs.clear(); }
     const path = typeof c === 'string' ? c : (c && typeof c === 'object' && !c.$el && typeof c.path === 'string') ? c.path : null;
     const hdr = path && /\.hdr$/i.test(path);
     const holder = hdr ? null : $SCNTex.holder(c);
@@ -7750,6 +7788,7 @@ function $swItem(s, d, axis) {
   switch (axis) {
     case 'h':
       s.flex = fx & $SW_H ? '1 1 0px' : d.fw || d.ns ? '0 0 auto' : '0 1 auto';
+      if (s.minWidth == null && d.leaf && d.tl <= 6) s.minWidth = 'max-content';      // a short word ("NEW", "×2") keeps its width: SwiftUI sizes the least flexible children of a row first
       if (s.minWidth == null) s.minWidth = d.sp != null ? d.sp + 'px' : '0px';
       if (fx & $SW_V) s.alignSelf = 'stretch';
       break;
@@ -7950,7 +7989,7 @@ class Text extends View {
     const grad = $swTextCss(ctx, s);
     if (ctx.ta) s.textAlign = $SW_TA[ctx.ta] ?? 'left';
     const d = $swD('div', s, [this.$img ? $swInlineIcon(this.$img, ctx) : this.$s], 0);
-    d.leaf = true; d.grad = grad;
+    d.leaf = true; d.grad = grad; d.tl = this.$s?.length ?? 2;
     $swTextLimit(d, ctx);
     return d;
   }
@@ -7989,6 +8028,8 @@ function $swEnvOf(v, ctx) {
 
 // Shrinking text to fit (minimumScaleFactor): checked after each render, for the texts on screen.
 const $swFitEls = new Set();
+// web fonts arriving after a fit change the text's width but not its box: fit again
+if (typeof document !== 'undefined' && document.fonts) document.fonts.addEventListener('loadingdone', () => { for (const el of $swFitEls) el.$fitKey = null; $swFitAll(); });
 function $swFitRef(el) { if (el) $swFitEls.add(el); }
 function $swFitAll() {
   if (!$swFitEls.size) return;
@@ -8001,7 +8042,8 @@ function $swFitAll() {
   if (!todo.length) return;
   for (const [el] of todo) { const fs = +el.dataset.fs; el.style.fontSize = fs + 'px'; }
   const scales = todo.map(([el]) => {
-    const w = el.clientWidth, sw = el.scrollWidth, ht = el.clientHeight, sh = el.scrollHeight;
+    const cs = getComputedStyle(el), px = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight), py = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);      // (padding is often on the text's own box: not part of the text)
+    const w = el.clientWidth - px, sw = el.scrollWidth - px, ht = el.clientHeight - py, sh = el.scrollHeight - py;
     let k = 1; if (sw > w + 0.5 && w > 0) k = Math.min(k, w / sw); if (sh > ht + 1 && ht > 0 && el.style.whiteSpace !== 'pre') k = Math.min(k, Math.sqrt(ht / sh));
     return Math.max(+el.dataset.msf, k * 0.995);
   });
@@ -8044,7 +8086,7 @@ const $swImgUrls = new WeakMap();
 /** A URL for a UIImage's pixels (an <img>'s own src, or a canvas's data URL per version); null while it is still loading. */
 function $swImgSrc(ui, host) {
   const cg = ui.cgImage ?? ui, el = cg?.$el;
-  if (!el || cg.$ready === false) {
+  if (!el || cg.$ready === false || cg.$pending) {      // ($pending: a derived picture, e.g. a thumbnail, whose source has not arrived: shown when it is painted)
     if (cg && typeof cg.$onChange === 'function' && host) {
       const w = cg.$swWait ?? (cg.$swWait = new Set());
       if (!w.size) { const un = cg.$onChange(() => { un?.(); const hs = [...w]; w.clear(); for (const x of hs) $swDirtyAdd(x); }); }
@@ -8177,7 +8219,8 @@ function $swShapeD(shape, paints, ctx, kp) {
       else ls.inset = off + 'px';
       return h('div', { key: i, style: ls });
     });
-    const s = { position: 'relative', pointerEvents: $swPtr(ctx) };
+    // a stroked-only shape (e.g. a border ring in an overlay) does not take touches inside it: SwiftUI hit-tests the stroke, so buttons under an outline stay tappable
+    const s = { position: 'relative', pointerEvents: paints.every(p => p.stroke !== undefined) ? 'none' : $swPtr(ctx) };
     if (circle) s.containerType = 'size';
     const d = $swD('div', s, layers, $SW_H | $SW_V); d.lv = 3;
     return d;
@@ -8456,6 +8499,8 @@ $Mod.prototype.$f = function (axis) {
       if (o.height != null) b &= ~$SW_V; else if (o.maxHeight != null) b |= $SW_V;
       return b;
     }
+    // a greedy view given an aspect ratio takes its width from the parent and its height from the ratio (CSS aspect-ratio), so it is no longer greedy vertically
+    case 'aspectRatio': { const b = $fx(this.inner, axis); return b === ($SW_H | $SW_V) && (typeof a[0] === 'number' || a[0]?.width) ? $SW_H : b; }
     case 'position': case 'ignoresSafeArea': case 'edgesIgnoringSafeArea': return $SW_H | $SW_V;
     case 'fixedSize': { let b = $fx(this.inner, axis); const o = a[0]; if (!o || o.horizontal) b &= ~$SW_H; if (!o || o.vertical) b &= ~$SW_V; return b; }
     case 'modifier': return $fx(a[0].body({ content: this.inner }), axis);
@@ -8691,12 +8736,13 @@ const $SW_APPLY = {
   fixedSize(d, a) {
     const o = a[0], hz = !o || o.horizontal, vt = !o || o.vertical;
     if (d.comp) d = $swWrap(d);
-    if (hz) { d.s.width = d.s.width ?? 'max-content'; d.fx &= ~$SW_H; d.ns = true; if (d.leaf && d.s.whiteSpace === 'pre-wrap') d.s.whiteSpace = 'pre'; }
-    if (vt) { d.fx &= ~$SW_V; d.ns = true; }
+    if (hz) { d.s.width = d.s.width ?? 'max-content'; d.s.maxWidth = 'none'; d.fx &= ~$SW_H; d.ns = true;      // (maxWidth: not cut to a narrow parent: "LEADERBOA…" over the RANKS tab)
+      if (d.leaf && d.s.whiteSpace === 'pre-wrap') d.s.whiteSpace = 'pre'; }
+    if (vt) { d.fx &= ~$SW_V; }      // (vertical only: still shrinks sideways in a row, so a text wraps to as many lines as it needs)
     return d;
   },
   layoutPriority(d, a) { if (a[0] > 0) d.ns = true; return d; },
-  aspectRatio(d, a) { const r = typeof a[0] === 'number' ? a[0] : a[0]?.width ? a[0].width / a[0].height : null; if (r && !d.comp) d.s.aspectRatio = String(r); return d; },
+  aspectRatio(d, a) { const r = typeof a[0] === 'number' ? a[0] : a[0]?.width ? a[0].width / a[0].height : null; if (!r) return d; if (d.comp) d = $swWrap(d); d.s.aspectRatio = String(r); if (d.fx === ($SW_H | $SW_V)) d.fx = $SW_H; return d; },      // (a component, e.g. a GeometryReader: on a box around it)
   scaledToFill(d) { return d; },
   scaledToFit(d) { return d; },
   onTapGesture(d, a) {
@@ -8936,6 +8982,14 @@ class Button extends View {
   $f(axis) { return $fx(this.$label, axis); }
   $d(ctx, kp) { return $swCompD((axis, key) => h($Btn, { key, btn: this, ctx, kp, axis }), this.$f(null)); }
 }
+/** Characters of a button label that is one Text under modifiers (41 for anything else: unknown). */
+function $swLabelLen(v) {
+  for (let i = 0; i < 30 && v instanceof $Mod; i++) v = v.inner;
+  if (v instanceof Text) return v.$s != null ? v.$s.length : 2;
+  if (v instanceof Image) return 2;
+  if (v instanceof $Stack) { let n = 0; for (const c of $swKidsOf(v)) { n += $swLabelLen(c.v); if (n > 40) break; } return n; }
+  return 41;
+}
 class $Btn extends Component {
   constructor(p) { super(p); this.state = { p: false }; this.$down = this.$down.bind(this); this.$move = this.$move.bind(this); this.$up = this.$up.bind(this); this.$cancel = this.$cancel.bind(this); this.$key = this.$key.bind(this); this.$click = this.$click.bind(this); }
   $down(e) { if (e.button > 0 || this.$dis) return; this.$id = e.pointerId; this.$rect = e.currentTarget.getBoundingClientRect(); try { e.currentTarget.setPointerCapture(e.pointerId); } catch {} this.setState({ p: true }); }
@@ -8960,6 +9014,9 @@ class $Btn extends Component {
     d.a = Object.assign(d.a ?? {}, { onPointerDown: this.$down, onPointerMove: this.$move, onPointerUp: this.$up, onPointerCancel: this.$cancel, onLostPointerCapture: this.$cancel,
       onKeyDown: this.$key, onClick: this.$click, tabIndex: 0, role: 'button', 'aria-disabled': ctx.dis ? 'true' : undefined });
     Object.assign(d.s, { cursor: ctx.dis ? 'default' : 'pointer', pointerEvents: ctx.hit === false || ctx.dis ? 'none' : 'auto', touchAction: 'manipulation', outline: 'none' });
+    // a button with a short caption ("SET", "TRY AGAIN") keeps its ideal width in a row: SwiftUI's HStack sizes its least flexible children first,
+    // so the long wrapping text beside it gives way (CSS flex shrinks every item in proportion to its width)
+    if (axis === 'h' && d.s.minWidth == null) { const n = $swLabelLen(btn.$label); if (n > 0 && n <= 14) d.s.minWidth = 'max-content'; }
     return $fin(d, axis, null);
   }
 }
@@ -8974,7 +9031,8 @@ class ScrollView extends View {
     else [o, fn] = tail(a, b);
     this.axes = axes; this.o = o; this.content = fn;
   }
-  $f() { return $SW_H | $SW_V; }
+  // a horizontal scroll row is as tall as its content (in the game it always sits in a VStack, often inside a vertical ScrollView whose nil height proposal gives the content's ideal height)
+  $f() { return this.axes === 'horizontal' ? $SW_H : $SW_H | $SW_V; }
   $d(ctx, kp) {
     const hz = this.axes === 'horizontal', kids = $swKidsOf(this);
     const s = { display: 'flex', flexDirection: hz ? 'row' : 'column', alignItems: hz ? 'center' : 'center', overflowX: hz || this.axes === 'both' ? 'auto' : 'hidden', overflowY: hz ? 'hidden' : 'auto',
@@ -8983,7 +9041,7 @@ class ScrollView extends View {
     let content;
     if (kids.length === 1) content = [$r(kids[0].v, ctx, kp + kids[0].k, ax, kids[0].k)];
     else content = [$fin($swD('div', { display: 'flex', flexDirection: hz ? 'row' : 'column', gap: '8px', alignItems: 'center', pointerEvents: 'none' }, kids.map(c => $r(c.v, ctx, kp + c.k, hz ? 'h' : 'v', c.k)), $fx(kids.map(c => c.v), hz ? 'h' : 'v')), ax, 'c')];
-    const d = $swD('div', s, content, $SW_H | $SW_V);
+    const d = $swD('div', s, content, this.$f());
     if (this.o.showsIndicators === false) d.a = { class: 'sw-nobar' };
     return d;
   }
@@ -39638,6 +39696,7 @@ const PI = Math.PI; const { min, max, abs, sqrt, pow, sin, cos, exp, log, floor,
 const DEBUG = false; const NSLog = () => {};
 function Int(x) { return Math.trunc(+x); }
 ${tail.toString()}
+${rounded.toString()}
 const Float = { random: (a, b) => a + Math.random() * (b - a) }, Double = Float, CGFloat = Float;
 const def = (o, k, get) => Object.defineProperty(o, k, { get, configurable: true });
 def(Array.prototype, 'count', function () { return this.length; }); def(Array.prototype, 'first', function () { return this[0]; });
@@ -39766,6 +39825,18 @@ const $Boot = {
     window.BRUCE_READY = true;
   },
 };
+// Tilt without a phone (Pocket Court on a Chromebook): the arrow keys / WASD held tip the "phone" that way (CMMotionManager.$virtual);
+// a real sensor, when there is one, wins (CMMotionManager.$sample prefers fresh sensor readings).
+const $Tilt = { held: new Set(), keys: { ArrowLeft: [-1, 0], KeyA: [-1, 0], ArrowRight: [1, 0], KeyD: [1, 0], ArrowUp: [0, 1], KeyW: [0, 1], ArrowDown: [0, -1], KeyS: [0, -1] },
+  update() {
+    let x = 0, y = 0; for (const k of $Tilt.held) { const v = $Tilt.keys[k]; x += v[0]; y += v[1]; }
+    if (!x && !y) { CMMotionManager.$virtual = null; return; }
+    const a = 0.45, gx = Math.sign(x) * a, gy = Math.sign(y) * a;      // about 27 degrees each way
+    CMMotionManager.$virtual = { gravity: { x: gx, y: gy, z: -Math.sqrt(Math.max(0, 1 - gx * gx - gy * gy)) } };
+  } };
+window.addEventListener('keydown', e => { if ($Tilt.keys[e.code] && !e.metaKey && !e.ctrlKey) { $Tilt.held.add(e.code); $Tilt.update(); } });
+window.addEventListener('keyup', e => { if ($Tilt.held.delete(e.code)) $Tilt.update(); });
+window.addEventListener('blur', () => { $Tilt.held.clear(); $Tilt.update(); });
 window.$eval = src => eval(src);      // testing: tools/run.mjs --eval "$eval('Game')" reaches the bundle's names
 runOnLoad();      // CONTRACT: onLoad(...) bodies run once every file has been declared
 $Boot.run();
