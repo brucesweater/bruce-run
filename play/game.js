@@ -36101,6 +36101,7 @@ class MenuView extends View {
       .background(Material.ultraThinMaterial, {in: new Capsule()}).overlay(new Capsule().stroke(stroke, {lineWidth: 2})).shadow({color: Color.black.opacity(0.3), radius: 8})
     }, act).buttonStyle(new Press());
     return new VStack({alignment: 'trailing', spacing: 12}, () => [
+      !this.dressing ? this.lapWorld : null,                                     // (web, Round 16: the city he plays, a picker to the shop's CITIES)
       !this.dressing ? pill("hand.tap.fill", Color.white, T("PLAY WITH BRUCE"), gold.opacity(0.45), () => { this.game.setTalk(true); }) : null,
       pill(this.dressing ? "xmark" : o === Outfit.none ? "hanger" : o.symbol, o === Outfit.none || this.dressing ? Color.white : hex(o.glow), this.dressing ? T("CLOSE") : T("OUTFITS"),
         this.dressing ? gold : gold.opacity(0.45),
@@ -36108,6 +36109,24 @@ class MenuView extends View {
       this.dressing ? new OutfitStrip({game: this.game, state: this.state}, () => { this.dressing = false; }).frame({width: 440})      // (under its button, on his right: clear of him)
         .transition(AnyTransition.move({edge: 'trailing'}).combined({with: AnyTransition.opacity})) : null,
     ]);
+  }
+  /// CHANGE WORLD: the city (or world) he is playing, with a caption and a ▾, to the shop's CITIES tab.
+  get lapWorld() {
+    const t = Theme.all[this.state.theme] ?? Theme.all[0];
+    return new Button({label: () =>
+      new HStack({spacing: 10}, () => [
+        new Text(t.icon).font(Font.system({size: 22})).frame({width: 24}),
+        new VStack({alignment: 'leading', spacing: 0}, () => [
+          new Text(T("CHANGE WORLD")).font(Font.system({size: 12, weight: 'heavy', design: 'rounded'})).tracking(0.5).foregroundStyle(gold).lineLimit(1).minimumScaleFactor(0.7),
+          new Text(T(t.name)).font(Font.system({size: 16, weight: 'black', design: 'rounded'})).foregroundStyle(Color.white).lineLimit(1).minimumScaleFactor(0.6),
+        ]),
+        new Spacer({minLength: 4}),
+        new Image({systemName: "chevron.down"}).font(Font.system({size: 14, weight: 'black'})).foregroundStyle(Color.white.opacity(0.8)),
+      ])
+      .padding('leading', 20).padding('trailing', 16).frame({width: 240, height: 52, alignment: 'leading'})
+      .background(Material.ultraThinMaterial, {in: new Capsule()}).overlay(new Capsule().stroke(gold.opacity(0.45), {lineWidth: 2})).shadow({color: Color.black.opacity(0.3), radius: 8})
+    }, () => { Sound.shared.play(SFX.tap); this.game.openSettings({at: "cities"}); })
+    .buttonStyle(new Press()).webClass('br-lapworld');
   }
   /// The pages as tiles, each with a readable name.
   lapDock(runs) {
@@ -38826,7 +38845,7 @@ class PageHeader extends View {
 class SettingsView extends View {
   constructor({game, state} = {}) {
     super();
-    this.game = game; this.state = state;
+    this.game = game; this.state = state; this.web = $web;      // (web: the cities' grid on a laptop)
   }
   get redeemedTitle() {
     const r = this.redeemed;
@@ -38975,42 +38994,52 @@ class SettingsView extends View {
     .padding('horizontal', 16);
   }
 
-  // the cities, as postcards to swipe through
+  // the cities, as postcards to swipe through (web, Round 16: on a laptop a grid as wide as the page, scrolled with the page)
   get cities() {
+    const lap = this.web.laptop;
+    const w = n => ({width: lap ? 262 : n});       // (a card's width: the phone row's; on a laptop every card is drawn as a pair's, 262 x 196.5, then fitted to its cell)
+    const fit = v => !lap ? v : new GeometryReader(g => v.fixedSize().scaleEffect(g.size.width / 262, {anchor: 'topLeading'})).aspectRatio(4 / 3, {contentMode: 'fit'});      // (scaled, not squeezed: squeezed, the halves' names broke mid-word, "SILHOUETT/E")
+    const card = i => {
+      const week = Weekly.isCity(i), mine = this.state.ownedCities.contains(i), owned = mine || week;      // (THIS WEEK's city: everyone's for its week)
+      return new Group(() => {
+        const j = Theme.partner(i);
+        if (j != null) {                       // a paired city: tap the half to start in (THIS WEEK's, not his: play it free, or buy it to keep)
+          return new PairPostcard({a: i, b: j, chosen: this.state.theme === i || this.state.theme === j ? this.state.theme : null, locked: !owned, free: this.state.freeCityPicks > 0}, k => { if (mine) { this.game.pickTheme(k); } else { this.pending = Purchase.city(week ? k : i); } })
+            .frame(w(262));
+        }
+        return new Button({label: () =>      // (Code City: the welcome week's, never sold)
+          new CityPostcard({index: i, selected: this.state.theme === i, locked: !owned, playing: this.state.theme === i, free: this.state.freeCityPicks > 0}).frame(w(196))
+        }, () => { if (mine || (week && Shop.giftOnly(i))) { this.game.pickTheme(i); } else if (Shop.giftOnly(i)) { this.giftCity = true; } else { this.pending = Purchase.city(i); } })
+        .buttonStyle(new Press());
+      })
+      .overlay({alignment: 'top'}, () => week ? new WeeklyBadge({owned: this.state.ownedCities.contains(i)}).offset({y: -6}) : null)
+      .id(i);
+    };
+    const cards = () => {
+      const last = Place.lastRun.rawValue, open = this.state.lastRunUnlocked;      // the Last Run's world, at the end of the list: picked once everything is his
+      return [
+        new ForEach(Theme.picks, {id: i => i}, i => fit(card(i))),
+        fit(new Button({label: () =>
+          new CityPostcard({index: last, selected: this.state.theme === last, locked: !open, playing: this.state.theme === last}).frame(w(196))
+            .overlay({alignment: 'bottom'}, () => !open ? new Text(T("how to unlock")).font(Font.system({size: 10, weight: 'black', design: 'rounded'})).foregroundStyle(ink).padding('horizontal', 8).frame({height: 20}).background(gold, {in: new Capsule()}).padding('bottom', 36) : null)
+        }, () => { if (open) { this.game.pickTheme(last); } else { this.game.openSettings({at: "lastRunCard"}); } })
+        .buttonStyle(new Press()).id(last)),
+      ];
+    };
+    const playing = this.state.theme === Place.lastRun.rawValue ? this.state.theme : Theme.city(this.state.theme);
     return new VStack({alignment: 'leading', spacing: 10}, () => [
       new SectionTitle({icon: "globe.asia.australia.fill", title: T("CITY STYLE"), trailing: this.state.freeCityPicks > 0 ? freePicksText(this.state.freeCityPicks) : `${Theme.owned(this.state.ownedCities)} / ${Theme.picks.count}`}).padding('horizontal', 22),
       new ScrollViewReader(proxy =>
+        lap ?
+          new LazyVGrid({columns: [new GridItem(GridItem.Size.adaptive({minimum: 216}), {spacing: 16})], spacing: 16}, cards)      // (laptop: every city and world in view, about four to a row as wide as the page, down the page)
+            .padding('horizontal', 18).padding('vertical', 8)
+            .onAppear(() => { DispatchQueue.main.asyncAfter(0.3, () => { proxy.scrollTo(playing); }); })      // (only if the one he plays is below the fold)
+        :
         new ScrollView('horizontal', {showsIndicators: false}, () =>
-          new LazyHStack({spacing: 12}, () => {
-            const each = new ForEach(Theme.picks, {id: i => i}, i => {
-              const week = Weekly.isCity(i), mine = this.state.ownedCities.contains(i), owned = mine || week;      // (THIS WEEK's city: everyone's for its week)
-              return new Group(() => {
-                const j = Theme.partner(i);
-                if (j != null) {                       // a paired city: tap the half to start in (THIS WEEK's, not his: play it free, or buy it to keep)
-                  return new PairPostcard({a: i, b: j, chosen: this.state.theme === i || this.state.theme === j ? this.state.theme : null, locked: !owned, free: this.state.freeCityPicks > 0}, k => { if (mine) { this.game.pickTheme(k); } else { this.pending = Purchase.city(week ? k : i); } })
-                    .frame({width: 262});
-                }
-                return new Button({label: () =>      // (Code City: the welcome week's, never sold)
-                  new CityPostcard({index: i, selected: this.state.theme === i, locked: !owned, playing: this.state.theme === i, free: this.state.freeCityPicks > 0}).frame({width: 196})
-                }, () => { if (mine || (week && Shop.giftOnly(i))) { this.game.pickTheme(i); } else if (Shop.giftOnly(i)) { this.giftCity = true; } else { this.pending = Purchase.city(i); } })
-                .buttonStyle(new Press());
-              })
-              .overlay({alignment: 'top'}, () => week ? new WeeklyBadge({owned: this.state.ownedCities.contains(i)}).offset({y: -6}) : null)
-              .id(i);
-            });
-            const last = Place.lastRun.rawValue, open = this.state.lastRunUnlocked;      // the Last Run's world, at the end of the list: picked once everything is his
-            return [
-              each,
-              new Button({label: () =>
-                new CityPostcard({index: last, selected: this.state.theme === last, locked: !open, playing: this.state.theme === last}).frame({width: 196})
-                  .overlay({alignment: 'bottom'}, () => !open ? new Text(T("how to unlock")).font(Font.system({size: 10, weight: 'black', design: 'rounded'})).foregroundStyle(ink).padding('horizontal', 8).frame({height: 20}).background(gold, {in: new Capsule()}).padding('bottom', 36) : null)
-              }, () => { if (open) { this.game.pickTheme(last); } else { this.game.openSettings({at: "lastRunCard"}); } })
-              .buttonStyle(new Press()).id(last),
-            ];
-          })
+          new LazyHStack({spacing: 12}, cards)
           .padding('horizontal', 18).padding('vertical', 8)
         )
-        .onAppear(() => { proxy.scrollTo(this.state.theme === Place.lastRun.rawValue ? this.state.theme : Theme.city(this.state.theme), {anchor: 'center'}); })
+        .onAppear(() => { proxy.scrollTo(playing, {anchor: 'center'}); })
       ),
     ]);
   }
@@ -41379,6 +41408,7 @@ const $WEB_LOC = [
   // Round 13B: the laptop menu's run button and the results' RUN AGAIN name the key
   ["CLICK TO RUN", ["点击开跑", "クリックでスタート", "클릭해서 달리기", "CLIC PARA CORRER"]],
   ["or press Enter", ["或按 Enter 键", "または Enter キー", "또는 Enter 키", "o pulsa Enter"]],
+  ["CHANGE WORLD", ["切换世界", "ワールド変更", "월드 변경", "CAMBIAR MUNDO"]],
 ];
 { const t = Loc.table; for (const [k, v] of $WEB_LOC) if (!t.has(k)) t.set(k, v); }
 // Weekly.swift (SwiftUI views, lines 41-77, 80-95, 118-129) → JS (Bruce Run web port)
