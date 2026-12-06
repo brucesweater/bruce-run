@@ -18,23 +18,63 @@
 <div id="start" role="dialog" aria-label="Bruce Run">
   <div class="start-col">
     <h1 class="start-title">BRUCE RUN</h1>
-    <p class="start-sub" id="start-sub">Loading…</p>
+    <p class="start-sub" id="start-sub" data-l="Loading…">Loading…</p>
     <div class="start-bar" aria-hidden="true"><div class="start-fill" id="start-fill"></div></div>
-    <button class="start-play" id="start-play" type="button" disabled>Play</button>
+    <button class="start-play" id="start-play" type="button" disabled data-l="Play">Play</button>
     <ul class="start-keys">
-      <li class="k"><kbd>←</kbd><kbd>→</kbd> or <kbd>A</kbd><kbd>D</kbd> change lane</li>
-      <li class="k"><kbd>↑</kbd> <kbd>W</kbd> or <kbd>Space</kbd> jump</li>
-      <li class="k"><kbd>↓</kbd> or <kbd>S</kbd> slide</li>
-      <li class="k"><kbd>Enter</kbd> run · <kbd>P</kbd> or <kbd>Esc</kbd> pause · <kbd>M</kbd> sound</li>
-      <li class="m">Mouse or finger: swipe to move, click or tap to jump</li>
-      <li class="t">Swipe left or right to change lane</li>
-      <li class="t">Swipe up or tap to jump, swipe down to slide</li>
+      <li class="k"><kbd>←</kbd><kbd>→</kbd> <span data-l="or">or</span> <kbd>A</kbd><kbd>D</kbd> <span data-l="change lane">change lane</span></li>
+      <li class="k"><kbd>↑</kbd> <kbd>W</kbd> <span data-l="or">or</span> <kbd data-l="Space">Space</kbd> <span data-l="jump">jump</span></li>
+      <li class="k"><kbd>↓</kbd> <span data-l="or">or</span> <kbd>S</kbd> <span data-l="slide">slide</span></li>
+      <li class="k"><kbd>Enter</kbd> <span data-l="run">run</span> · <kbd>P</kbd> <span data-l="or">or</span> <kbd>Esc</kbd> <span data-l="pause">pause</span> · <kbd>M</kbd> <span data-l="sound">sound</span></li>
+      <li class="m" data-l="Mouse or finger: swipe to move, click or tap to jump">Mouse or finger: swipe to move, click or tap to jump</li>
+      <li class="t" data-l="Swipe left or right to change lane">Swipe left or right to change lane</li>
+      <li class="t" data-l="Swipe up or tap to jump, swipe down to slide">Swipe up or tap to jump, swipe down to slide</li>
     </ul>
     <p class="start-note" id="start-note"></p>
-    <p class="start-app"><a href="https://apps.apple.com/app/id6827835863" target="_blank" rel="noopener">Get Bruce Run on the iPhone</a></p>
+    <p class="start-app"><a href="https://apps.apple.com/app/id6827835863" target="_blank" rel="noopener" data-l="Get Bruce Run on the iPhone">Get Bruce Run on the iPhone</a></p>
   </div>
 </div>
-<div id="turn" aria-hidden="true"><div class="turn-col"><div class="turn-phone"></div><p>Turn your phone upright to play</p></div></div>
+<div id="turn" aria-hidden="true"><div class="turn-col"><div class="turn-phone"></div><p data-l="Turn your phone upright to play">Turn your phone upright to play</p></div></div>
+<script>
+// Round 9B: the start screen speaks the player's language before the game has loaded: the language picked in the game
+// (localStorage br.lang: 0 en, 1 zh, 2 ja, 3 ko, 4 es; or ?lang=N), else the browser's. 90-boot.js uses BR_START.t for its messages.
+(function () {
+  var L = {
+    "Loading…": ["加载中…", "読み込み中…", "불러오는 중…", "Cargando…"],
+    "Ready": ["准备好了", "準備OK", "준비 완료", "Listo"],
+    "Play": ["开玩", "プレイ", "플레이", "Jugar"],
+    "or": ["或", "か", "또는", "o"],
+    "Space": ["空格", "スペース", "스페이스", "Espacio"],
+    "change lane": ["换道", "レーン変更", "차선 변경", "cambiar de carril"],
+    "jump": ["跳", "ジャンプ", "점프", "saltar"],
+    "slide": ["滑铲", "スライド", "슬라이드", "barrerse"],
+    "run": ["开跑", "スタート", "달리기", "correr"],
+    "pause": ["暂停", "ポーズ", "일시정지", "pausa"],
+    "sound": ["声音", "サウンド", "소리", "sonido"],
+    "Mouse or finger: swipe to move, click or tap to jump": ["鼠标或手指：滑动来移动，点击来跳", "マウスか指：スワイプで移動、クリックかタップでジャンプ", "마우스나 손가락: 스와이프로 이동, 클릭이나 탭으로 점프", "Ratón o dedo: desliza para moverte, haz clic o toca para saltar"],
+    "Swipe left or right to change lane": ["左右滑动换道", "左右スワイプでレーン変更", "좌우로 스와이프해 차선 변경", "Desliza a los lados para cambiar de carril"],
+    "Swipe up or tap to jump, swipe down to slide": ["上滑或点一下跳，下滑滑铲", "上スワイプかタップでジャンプ、下スワイプでスライド", "위로 스와이프나 탭으로 점프, 아래로 슬라이드", "Desliza arriba o toca para saltar, abajo para barrerte"],
+    "Get Bruce Run on the iPhone": ["下载 iPhone 版 Bruce Run", "iPhone 版 Bruce Run を入手", "iPhone용 Bruce Run 받기", "Consigue Bruce Run para iPhone"],
+    "Turn your phone upright to play": ["把手机竖过来再玩", "スマホを縦にして遊んでね", "폰을 세로로 돌려서 플레이해", "Pon el móvil en vertical para jugar"],
+    "This browser can't show the 3D game (WebGL 2 is turned off or not supported).": ["这个浏览器显示不了 3D 游戏（WebGL 2 被关闭或不支持）。", "このブラウザでは 3D ゲームを表示できない（WebGL 2 がオフか非対応）。", "이 브라우저는 3D 게임을 보여 줄 수 없어 (WebGL 2가 꺼져 있거나 지원 안 됨).", "Este navegador no puede mostrar el juego 3D (WebGL 2 está desactivado o no es compatible)."],
+    "Could not load the game files. Check the connection, then reload the page.": ["游戏文件加载失败。检查一下网络，再刷新页面。", "ゲームのファイルを読み込めなかった。接続を確かめて、ページを再読み込みして。", "게임 파일을 불러오지 못했어. 연결을 확인하고 페이지를 새로고침해.", "No se pudieron cargar los archivos. Revisa la conexión y recarga la página."],
+    "The game could not start.": ["游戏没能启动。", "ゲームを始められなかった。", "게임을 시작할 수 없었어.", "El juego no pudo arrancar."]
+  };
+  var n = -1;
+  try { var q = /[?&]lang=(\d)/.exec(location.search); if (q) n = +q[1]; else { var v = localStorage.getItem("br.lang"); if (v != null) n = parseInt(v, 10); } } catch (e) {}
+  if (!(n >= 0 && n <= 4)) {
+    var c = ((navigator.languages && navigator.languages[0]) || navigator.language || "en").toLowerCase();
+    n = /^zh/.test(c) ? 1 : /^ja/.test(c) ? 2 : /^ko/.test(c) ? 3 : /^es/.test(c) ? 4 : 0;
+  }
+  var t = function (s) { var r = L[s]; return n > 0 && r ? r[n - 1] : s; };
+  window.BR_START = { lang: n, t: t };
+  if (n > 0) {
+    document.documentElement.lang = ["en", "zh-Hans", "ja", "ko", "es"][n];
+    var els = document.querySelectorAll("[data-l]");
+    for (var i = 0; i < els.length; i++) els[i].textContent = t(els[i].getAttribute("data-l"));
+  }
+})();
+</script>
 <noscript><p class="nojs">Bruce Run needs JavaScript turned on.</p></noscript>
 <script type="module" src="./game.js"></script>
 </body>

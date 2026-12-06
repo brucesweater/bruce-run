@@ -3744,6 +3744,7 @@ class SCNNode {
     this.$op = 1; this.$hidden = false; this.$cast = true; this.$order = 0; this.$mask = 1;
     this.$cons = null; this.$skinner = null; this.$morpher = null; this.$ps = null; this.$acts = null; this.$paused = false;
     this.$obj = null; this.$mesh = null; this.$eop = 1; this.$unsubs = null; this.$lt = null; this.$sceneOf = null; this.$prepAt = 0; this.$idle = 0;
+    this.$bat = null; this.$noBatch = false; this.$touchAt = -1e9;      // (web: static batching, 43-scenekit-batch.js)
     if (o != null) { if (DEBUG) checkKeys(o, ['geometry'], 'SCNNode'); if (o.geometry) this.geometry = o.geometry; }
   }
 
@@ -3814,6 +3815,7 @@ class SCNNode {
   /** Writes the transform through to THREE (only when realized). */
   $dirty() {
     const o = this.$obj; if (o === null) return;
+    if (this.$bat) $scnBatchTouch(this);
     $scnLocal(this, o.matrix); o.matrixWorldNeedsUpdate = true;
   }
 
@@ -3871,13 +3873,13 @@ class SCNNode {
 
   // ---- appearance ----
   get opacity() { return this.$op; }
-  set opacity(v) { if (v === this.$op) return; this.$op = v; if (this.$obj !== null) $scnOpacityDown(this, this.$parent && this.$parent.$obj ? this.$parent.$eop : 1); }
+  set opacity(v) { if (v === this.$op) return; if (this.$bat) $scnBatchTouch(this); this.$op = v; if (this.$obj !== null) $scnOpacityDown(this, this.$parent && this.$parent.$obj ? this.$parent.$eop : 1); }
   get isHidden() { return this.$hidden; }
-  set isHidden(v) { v = !!v; this.$hidden = v; if (this.$obj !== null) this.$obj.visible = !v; }
+  set isHidden(v) { v = !!v; if (this.$bat && v !== this.$hidden) $scnBatchTouch(this); this.$hidden = v; if (this.$obj !== null) this.$obj.visible = !v; }
   get castsShadow() { return this.$cast; }
-  set castsShadow(v) { this.$cast = !!v; if (this.$mesh) this.$mesh.castShadow = this.$cast; }
+  set castsShadow(v) { if (this.$bat && !!v !== this.$cast) $scnBatchTouch(this); this.$cast = !!v; if (this.$mesh) this.$mesh.castShadow = this.$cast; }
   get renderingOrder() { return this.$order; }
-  set renderingOrder(v) { this.$order = v; if (this.$mesh) this.$mesh.renderOrder = v; }
+  set renderingOrder(v) { if (this.$bat && v !== this.$order) $scnBatchTouch(this); this.$order = v; if (this.$mesh) this.$mesh.renderOrder = v; }
   get categoryBitMask() { return this.$mask; }
   set categoryBitMask(v) { this.$mask = v; }
   get isPaused() { return this.$paused; }
@@ -3905,6 +3907,7 @@ class SCNNode {
   set camera(c) { this.$cam = c ?? null; }
   get constraints() { return this.$cons; }
   set constraints(a) {
+    if (this.$bat) $scnBatchTouch(this);
     this.$cons = a && a.length ? a.slice() : (a ? [] : null);
     if (this.$obj !== null) { if (this.$cons && this.$cons.length) $SCN.constrained.add(this); else { $SCN.constrained.delete(this); this.$dirty(); } }
   }
@@ -4018,6 +4021,7 @@ class SCNNode {
   // ---- actions ----
   /** runAction(action) · runAction(action, completion) · runAction(action, {forKey}) · runAction(action, {forKey}, completion) */
   runAction(a, o, done) {
+    if (this.$bat) $scnBatchTouch(this);
     if (typeof o === 'function') { done = o; o = null; }
     const key = o?.forKey ?? null;
     if (key != null) this.removeAction({ forKey: key });
@@ -4055,6 +4059,7 @@ function $scnRealize(n, parentObj, parentOp) {
   const k = n.$kids; if (k) for (let i = 0; i < k.length; i++) $scnRealize(k[i], o, n.$eop);
 }
 function $scnUnrealize(n) {
+  if (n.$bats) { for (const b of n.$bats.slice()) $scnUnbatch(b, 'gone'); }
   const k = n.$kids; if (k) for (let i = 0; i < k.length; i++) if (k[i].$obj !== null) $scnUnrealize(k[i]);
   if (n.$mesh) $scnDropMesh(n);
   if (n.$lt) $scnDropLight(n);
@@ -4067,16 +4072,47 @@ function $scnOpacityDown(n, parentOp) {
   if (n.$mesh) $scnRefreshMats(n);
   const k = n.$kids; if (k) for (let i = 0; i < k.length; i++) if (k[i].$obj !== null) $scnOpacityDown(k[i], n.$eop);
 }
-function $scnMatList(n, geo = n.$mesh?.geometry) {
+function $scnMatList(n, geo = n.$mesh?.$base ?? n.$mesh?.geometry) {
   const g = n.$geo, mats = g.$matsForDraw(), groups = g.$groupCount(), vc = !!geo?.attributes?.color;
   if (groups <= 1) return $scnThreeMat(mats[0], n.$eop, vc);
   const out = new Array(groups);
   for (let i = 0; i < groups; i++) out[i] = $scnThreeMat(mats.length ? mats[i % mats.length] : null, n.$eop, vc);
   return out;
 }
+/** Web-only (draw calls): neighbouring elements that end up with the same THREE material are drawn as one group. The mesh gets a
+ *  variant of the shared geometry (same attributes and index buffers, merged groups; cached on the base geometry, disposed with it)
+ *  and a matching material list. Draw order and pixels are unchanged; a box with one material is 1 draw instead of 6. */
+function $scnSetMats(mesh, base, list) {
+  if (!Array.isArray(list) || $SCNBatch.off) { mesh.geometry = base; mesh.material = list; return; }
+  const gs = base.groups; let key = '', runs = 0, prevMat = null, prevEnd = -1;
+  for (let i = 0; i < gs.length; i++) { const gr = gs[i], m = list[gr.materialIndex];
+    if (m === prevMat && gr.start === prevEnd) { prevEnd = gr.start + gr.count; continue; }
+    if (prevMat !== null) key += prevEnd + ';'; key += gr.start + ':'; runs++; prevMat = m; prevEnd = gr.start + gr.count; }
+  key += prevEnd;
+  if (runs === gs.length) { mesh.geometry = base; mesh.material = list; return; }
+  let v = base.$runs?.get(key);
+  if (!v) {
+    v = new THREE.BufferGeometry(); v.index = base.index; v.attributes = base.attributes; v.morphAttributes = base.morphAttributes;
+    if (!base.boundingSphere) base.computeBoundingSphere(); if (!base.boundingBox) base.computeBoundingBox();
+    v.boundingSphere = base.boundingSphere; v.boundingBox = base.boundingBox;
+    const whole = runs === 1 && gs[0].start === 0 && prevEnd === base.index.count;
+    if (!whole) { let pm = null, pe = -1, k = -1;
+      for (let i = 0; i < gs.length; i++) { const gr = gs[i], m = list[gr.materialIndex];
+        if (m === pm && gr.start === pe) { v.groups[k].count += gr.count; pe += gr.count; continue; }
+        v.addGroup(gr.start, gr.count, ++k); pm = m; pe = gr.start + gr.count; } }
+    v.$whole = whole; (base.$runs ??= new Map()).set(key, v);
+  }
+  mesh.geometry = v;
+  if (v.$whole) { mesh.material = list[gs[0].materialIndex]; return; }
+  const ml = new Array(v.groups.length); let k = 0, pm = null, pe = -1;
+  for (let i = 0; i < gs.length; i++) { const gr = gs[i], m = list[gr.materialIndex]; if (m === pm && gr.start === pe) { pe += gr.count; continue; } ml[k++] = m; pm = m; pe = gr.start + gr.count; }
+  mesh.material = ml;
+}
+const $SCNBatch = { off: false };
 function $scnRefreshMats(n) {
   const mesh = n.$mesh; if (!mesh) return;
-  mesh.material = $scnMatList(n);
+  if (mesh.$bat) $scnBatchTouch(n);
+  $scnSetMats(mesh, mesh.$base, $scnMatList(n));
   if (mesh.$extra) for (const x of mesh.$extra) x.material = $scnThreeMat(n.$geo.$matsForDraw()[x.$el % Math.max(1, n.$geo.$matsForDraw().length)], n.$eop);
 }
 function $scnSubscribe(n) {
@@ -4093,6 +4129,7 @@ function $scnBuildMesh(n) {
   let mesh;
   if (n.$skinner) { mesh = new THREE.SkinnedMesh(rec.geo, mats); mesh.frustumCulled = false; $SCN.skins.add(n); }
   else mesh = new THREE.Mesh(rec.geo, mats);
+  mesh.$base = rec.geo; $scnSetMats(mesh, rec.geo, mats);
   mesh.matrixAutoUpdate = false;
   if (rec.scale) mesh.matrix.makeScale(rec.scale[0], rec.scale[1], rec.scale[2]);
   mesh.castShadow = n.$cast; mesh.receiveShadow = true; mesh.renderOrder = n.$order; mesh.$node = n;
@@ -4110,6 +4147,7 @@ function $scnBuildMesh(n) {
 }
 function $scnDropMesh(n) {
   const mesh = n.$mesh; if (!mesh) return;
+  if (mesh.$bat) $scnBatchTouch(n);
   mesh.removeFromParent(); n.$mesh = null; mesh.$node = null;
   if (n.$unsubs) { for (const u of n.$unsubs) u(); n.$unsubs = null; }
   if (mesh.isSkinnedMesh && mesh.skeleton) mesh.skeleton.dispose();
@@ -4736,7 +4774,7 @@ function $scnDynAttr(src) {
   return new THREE.InterleavedBufferAttribute(ib, src.componentsPerVector, src.dataOffset / 4);
 }
 function $scnDisposeRec(rec) {
-  rec.geo.dispose();
+  rec.geo.dispose(); if (rec.geo.$runs) { for (const v of rec.geo.$runs.values()) v.dispose(); rec.geo.$runs = null; }
   if (rec.extra) for (const x of rec.extra) x.geo.dispose();
   for (const k of Object.keys(rec.geo.attributes)) { const a = rec.geo.attributes[k]; if (a.isInterleavedBufferAttribute) $SCNGeo.dyn.delete(a.data); }
 }
@@ -6093,6 +6131,223 @@ const $SCNLoop = {
     if (L.views.size) requestAnimationFrame(L.tick); else L.running = false;
   },
 };
+// Web-only (draw calls, round 9A): static batching of a stretch of course.
+// The game marks a section node with $scnBatchLater(node) when it has been laid. Some frames later (one section per frame) the
+// still, opaque, plain meshes below it are merged into one mesh per THREE material (positions/normals baked into the section's
+// space, same material objects, same shadow casting and rendering order); the originals stay in the graph, only their THREE
+// meshes are hidden. Any change to a node of a batch (transform, hidden, opacity, materials, geometry, actions, constraints,
+// removal) dissolves it at once (the originals show again) and the section is batched again later without that node.
+// Pixels are unchanged: same materials, same triangles in the same space; transparent, blended and shader-modified materials,
+// mirrored nodes, skinned/dynamic/line geometry are left alone.
+
+if (typeof location !== 'undefined' && new globalThis.URLSearchParams(location.search).get('batch') === '0') $SCNBatch.off = true;      // (`?batch=0`: both off, to compare)
+Object.assign($SCNBatch, { q: [], minAge: 0.35, retryAge: 1.0, quiet: 1.5, chunkVerts: 12000, maxPieces: 4000, built: 0, broken: 0, ms: 0, maxMs: 0 });
+
+/** Game seam: a section of course has been laid below `node` (World.spawnSection & co). */
+function $scnBatchLater(node) { if (!node || node.$batchQ) return; node.$batchQ = true; node.$batchAt = SCNFrame.time; $SCNBatch.q.push(node); }
+
+/** Every frame (SCNFrame hook): build at most one section's batch whose section is realized and old enough. */
+function $scnBatchPump() {
+  const B = $SCNBatch, q = B.q; if (!q.length || B.off) return;
+  const now = SCNFrame.time;
+  for (let i = 0; i < q.length; i++) {
+    const n = q[i];
+    if (n.$obj === null && !n.$parent) { q.splice(i, 1); i--; n.$batchQ = false; continue; }      // gone before it was batched
+    if (n.$obj === null || now - n.$batchAt < (n.$batchTries ? B.retryAge : B.minAge)) continue;
+    q.splice(i, 1); n.$batchQ = false;
+    const t0 = performance.now(); $scnBatchBuild(n); const d = performance.now() - t0; B.ms += d; if (d > B.maxMs) B.maxMs = d;
+    return;
+  }
+}
+
+function $scnBatchStill(k) {
+  return !(k.$acts || (k.$cons && k.$cons.length) || k.$light || k.$hidden || k.$op !== 1 || k.$noBatch || k.$skinner || k.$morpher || (k.$ps && k.$ps.length));
+}
+function $scnBatchMatOK(m) {
+  if (!m || m.transparent || m.blending !== THREE.NormalBlending || !m.depthWrite || !m.depthTest || m.isShaderMaterial || m.wireframe) return false;
+  const key = m.customProgramCacheKey ? m.customProgramCacheKey() : '';
+  if (key && key.startsWith('scn:') && key.split('|').length > 5) return false;      // shader modifiers may read model-space positions
+  return true;
+}
+const $SCN_BATCH_ATTRS = { position: 3, normal: 3, uv: 2, color: 3 };
+function $scnBatchAttrSig(geo) {
+  let sig = '';
+  for (const k in geo.attributes) { const a = geo.attributes[k]; if (!(k in $SCN_BATCH_ATTRS) || a.isInterleavedBufferAttribute || a.itemSize !== $SCN_BATCH_ATTRS[k] || a.normalized) return null; sig += k[0]; }
+  if (!geo.attributes.position || !geo.index) return null;
+  for (const k in geo.morphAttributes) if (geo.morphAttributes[k].length) return null;
+  return sig;
+}
+
+function $scnBatchBuild(sec) {
+  const so = sec.$obj; if (!so || !sec.$kids) return;
+  const now = SCNFrame.time, M = new THREE.Matrix4(), B = $SCNBatch;
+  let pieces = new Map(), kidsIn = [], verts = 0;
+  // walk: a node whose own state is still; its kids too (a moving/hidden node leaves its whole subtree out)
+  const walk = (n, depth) => {
+    const kids = n.$kids; if (!kids) return;
+    for (let i = 0; i < kids.length; i++) {
+      const k = kids[i]; if (k.$obj === null || !$scnBatchStill(k) || now - k.$touchAt < B.quiet) continue;
+      const mesh = k.$mesh;
+      if (mesh && !mesh.$bat && !mesh.$extra && !mesh.isSkinnedMesh && mesh.visible) {
+        const geo = mesh.geometry, sig = $scnBatchAttrSig(geo);
+        // the mesh in the section's space: mesh.matrix · node.matrix · … up to the section
+        M.copy(mesh.matrix); for (let o = mesh.parent; o && o !== so; o = o.parent) M.premultiply(o.matrix);
+        if (sig && M.determinant() > 0) {
+          const mats = Array.isArray(mesh.material) ? mesh.material : null;
+          const list = mats ? geo.groups.map(g => [mats[g.materialIndex], g.start, g.count]) : [[mesh.material, 0, geo.index.count]];
+          if (list.every(x => $scnBatchMatOK(x[0]))) {
+            const mw = M.clone();
+            for (const [m, start, count] of list) {
+              const key = m.id + '|' + sig + '|' + (mesh.castShadow ? 1 : 0) + '|' + mesh.renderOrder;
+              let p = pieces.get(key); if (!p) pieces.set(key, p = { mat: m, sig, cast: mesh.castShadow, order: mesh.renderOrder, items: [] });
+              p.items.push({ mesh, geo, M: mw, start, count });
+            }
+            verts += geo.attributes.position.count;
+          }
+        }
+      }
+      if (depth < 6) walk(k, depth + 1);
+    }
+  };
+  // chunks of the section's own kids (a vertex budget each), so a rebuild after changes stays small
+  const kids = sec.$kids;
+  for (let i = 0; i <= kids.length; i++) {
+    const k = kids[i];
+    if (k) { if (k.$bat && !k.$bat.dead) continue; walk({ $kids: [k] }, 0); kidsIn.push(k); }
+    if (verts >= B.chunkVerts || (!k && pieces.size)) {
+      $scnBatchChunk(sec, so, pieces, kidsIn); pieces = new Map(); kidsIn = []; verts = 0;
+      if (k && i + 1 < kids.length && !sec.$batchQ) { sec.$batchQ = true; sec.$batchAt = -1e9; B.q.unshift(sec); return; }      // one chunk a frame: the rest next frame
+    }
+  }
+}
+function $scnBatchChunk(sec, so, pieces, kidsIn) {
+  // only where pieces share a material; a mesh joins only if all its pieces are merged (repeat until stable)
+  let use = [...pieces.values()];
+  for (;;) {
+    const single = new Set(); for (const p of use) if (p.items.length < 2) for (const it of p.items) single.add(it.mesh);
+    const next = use.map(p => ({ ...p, items: p.items.filter(it => !single.has(it.mesh)) })).filter(p => p.items.length >= 2);
+    const n0 = use.reduce((a, p) => a + p.items.length, 0), n1 = next.reduce((a, p) => a + p.items.length, 0); use = next; if (n0 === n1) break;
+  }
+  if (!use.length) return;
+  const bat = { sec, objs: [], meshes: new Map(), nodes: new Set(), kids: kidsIn, detached: 0, dead: false };
+  for (const p of use) {
+    const o = $scnBatchMerge(p, so); bat.objs.push(o);
+    for (const it of p.items) { let r = bat.meshes.get(it.mesh); if (!r) bat.meshes.set(it.mesh, r = []); r.push(o, it.at, it.count); }
+  }
+  for (const mesh of bat.meshes.keys()) { mesh.visible = false; mesh.$bat = bat; for (let o = mesh.parent; o && o !== so; o = o.parent) if (o.$node) { o.$node.$bat = bat; bat.nodes.add(o.$node); } }
+  for (const k of kidsIn) if (k.$bat !== bat) k.$bat = bat;      // (the chunk's kids, batched or not, are not walked again until it is rebuilt)
+  for (const o of bat.objs) so.add(o);
+  (sec.$bats ??= []).push(bat);
+  $SCNBatch.built++;
+}
+
+function $scnBatchMerge(p, so) {
+  // vertices: only those an item's index range uses, remapped
+  let nv = 0; const plans = [];
+  for (const it of p.items) {
+    const ix = it.geo.index.array, map = new Map(); const local = new Uint32Array(it.count);
+    for (let i = 0; i < it.count; i++) { const v = ix[it.start + i]; let w = map.get(v); if (w === undefined) { w = map.size; map.set(v, w); } local[i] = w; }
+    const verts = new Uint32Array(map.size); for (const [v, w] of map) verts[w] = v;
+    plans.push({ it, verts, local, base: nv }); nv += map.size;
+  }
+  const hasN = p.sig.includes('n'), hasU = p.sig.includes('u'), hasC = p.sig.includes('c');
+  const pos = new Float32Array(nv * 3), nor = hasN ? new Float32Array(nv * 3) : null, uv = hasU ? new Float32Array(nv * 2) : null, col = hasC ? new Float32Array(nv * 3) : null;
+  let ni = 0; for (const it of p.items) ni += it.count;
+  const idx = nv > 65535 ? new Uint32Array(ni) : new Uint16Array(ni);
+  const N = new THREE.Matrix3(); let at = 0;
+  for (const { it, verts, local, base } of plans) {
+    const e = it.M.elements; N.getNormalMatrix(it.M); const n = N.elements;
+    const P = it.geo.attributes.position, NN = it.geo.attributes.normal, U = it.geo.attributes.uv, C = it.geo.attributes.color;
+    for (let w = 0; w < verts.length; w++) {
+      const v = verts[w], o = (base + w);
+      const x = P.getX(v), y = P.getY(v), z = P.getZ(v);
+      pos[o * 3] = e[0] * x + e[4] * y + e[8] * z + e[12]; pos[o * 3 + 1] = e[1] * x + e[5] * y + e[9] * z + e[13]; pos[o * 3 + 2] = e[2] * x + e[6] * y + e[10] * z + e[14];
+      if (nor) { const a = NN.getX(v), b = NN.getY(v), c = NN.getZ(v); let X = n[0] * a + n[3] * b + n[6] * c, Y = n[1] * a + n[4] * b + n[7] * c, Z = n[2] * a + n[5] * b + n[8] * c; const l = Math.hypot(X, Y, Z) || 1; nor[o * 3] = X / l; nor[o * 3 + 1] = Y / l; nor[o * 3 + 2] = Z / l; }
+      if (uv) { uv[o * 2] = U.getX(v); uv[o * 2 + 1] = U.getY(v); }
+      if (col) { col[o * 3] = C.getX(v); col[o * 3 + 1] = C.getY(v); col[o * 3 + 2] = C.getZ(v); }
+    }
+    it.at = at; for (let i = 0; i < local.length; i++) idx[at++] = local[i] + base;
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  if (nor) g.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+  if (uv) g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  if (col) g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  g.setIndex(new THREE.BufferAttribute(idx, 1)); g.computeBoundingSphere(); g.computeBoundingBox();
+  const m = new THREE.Mesh(g, p.mat); m.matrixAutoUpdate = false; m.castShadow = p.cast; m.receiveShadow = true; m.renderOrder = p.order; m.$batchMesh = true;
+  return m;
+}
+
+/** Dissolves a chunk: originals shown again, merged meshes dropped; the section is batched again later. */
+function $scnUnbatch(bat, why) {
+  if (!bat || bat.dead) return; bat.dead = true; if (why !== 'gone') $SCNBatch.broken++;
+  for (const o of bat.objs) { o.removeFromParent(); o.geometry.dispose(); }
+  for (const mesh of bat.meshes.keys()) { mesh.$bat = null; if (mesh.$node && mesh.$node.$mesh === mesh) mesh.visible = true; }
+  for (const n of bat.nodes) if (n.$bat === bat) n.$bat = null;
+  for (const k of bat.kids) if (k.$bat === bat) k.$bat = null;
+  const s = bat.sec; if (s.$bats) { const i = s.$bats.indexOf(bat); if (i >= 0) s.$bats.splice(i, 1); }
+  if (why === 'gone' || s.$obj === null) return;
+  if (!s.$batchQ) { s.$batchQ = true; s.$batchAt = SCNFrame.time; s.$batchTries = (s.$batchTries ?? 0) + 1; $SCNBatch.q.push(s); }
+}
+/** Node-side hook: node `n` (or its mesh) is about to change. Its meshes leave the chunk at once (their triangles in the merged
+ *  index become degenerate, one small index upload; the originals show); once a quarter of a chunk has left, it is rebuilt. */
+function $scnBatchTouch(n) {
+  const b = n.$bat; if (!b) return;
+  if ($SCNBatch.trace) { const k = new Error().stack.split('\n').slice(2, 6).map(x => x.trim().slice(3, 60)).join(' < '); $SCNBatch.trace[k] = ($SCNBatch.trace[k] ?? 0) + 1; }
+  n.$touchAt = SCNFrame.time; n.$bat = null;
+  if (b.dead) return;
+  const so = b.sec.$obj, no = n.$obj;
+  for (const [mesh, r] of b.meshes) {
+    let under = false; for (let o = mesh; o && o !== so; o = o.parent) if (o === no) { under = true; break; }
+    if (!under) continue;
+    for (let i = 0; i < r.length; i += 3) { const ia = r[i].geometry.index; ia.array.fill(0, r[i + 1], r[i + 1] + r[i + 2]); ia.addUpdateRange(r[i + 1], r[i + 2]); ia.needsUpdate = true; }
+    b.meshes.delete(mesh); mesh.$bat = null; for (let o = mesh.parent; o && o !== no; o = o.parent) if (o.$node && o.$node.$bat === b) o.$node.$bat = null;
+    if (mesh.$node && mesh.$node.$mesh === mesh) mesh.visible = true;
+    b.detached++;
+  }
+  if (b.detached >= Math.max(3, (b.meshes.size + b.detached) / 4) || b.meshes.size === 0) $scnUnbatch(b);
+}
+
+// Web-only (draw calls): many copies of one small moving thing (the coins: one shared geometry and material, each bobbing and
+// spinning on its own) are drawn as one THREE.InstancedMesh. The game flags the nodes ($scnInstanced(node)); every frame, after the
+// game's update, the visible, still-plain ones (no actions, opacity 1, opaque material) have their world matrices copied into the
+// instanced mesh and their own meshes hidden. A new instanced mesh is drawn alongside the originals for its first 45 frames (same
+// pixels) so its program is compiled before the originals hide.
+const $SCNInst = { nodes: new Set(), groups: new Map(), hidden: new Set(), off: false, warm: 45 };
+function $scnInstanced(n) { $SCNInst.nodes.add(n); }
+function $scnInstPump(view) {
+  const I = $SCNInst, scene = view && view.$scene3; if (!scene) return;
+  for (const m of I.hidden) m.visible = true;
+  I.hidden.clear();
+  for (const g of I.groups.values()) g.n = 0;
+  if (I.off || $SCNBatch.off) { for (const g of I.groups.values()) g.im.count = 0; return; }
+  for (const n of I.nodes) {
+    const mesh = n.$mesh;
+    if (n.$obj === null) { if (n.$instSeen) I.nodes.delete(n); continue; }
+    n.$instSeen = true;
+    if (!mesh || n.$acts || n.$eop !== 1 || Array.isArray(mesh.material) || mesh.isSkinnedMesh || mesh.$extra) continue;
+    const mat = mesh.material; if (!$scnBatchMatOK(mat)) continue;
+    let o = mesh, vis = true, top = null; for (; o; o = o.parent) { if (!o.visible) { vis = false; break; } top = o; }
+    if (!vis || top !== scene) continue;
+    const key = mesh.geometry.id + '|' + mat.id + '|' + (mesh.castShadow ? 1 : 0) + '|' + mesh.renderOrder;
+    let g = I.groups.get(key);
+    if (!g) I.groups.set(key, g = { im: null, cap: 0, n: 0, list: [], geo: mesh.geometry, mat, cast: mesh.castShadow, order: mesh.renderOrder, age: 0 });
+    g.list[g.n++] = mesh;
+  }
+  for (const [key, g] of I.groups) {
+    if (g.n < 4) { if (g.im) g.im.count = 0; if (g.n === 0 && g.im && g.idle++ > 600) { g.im.removeFromParent(); g.im.dispose(); I.groups.delete(key); } continue; }
+    g.idle = 0;
+    if (g.n > g.cap) { if (g.im) { g.im.removeFromParent(); g.im.dispose(); } g.cap = Math.max(64, g.n * 2); g.im = new THREE.InstancedMesh(g.geo, g.mat, g.cap); g.im.frustumCulled = false; g.im.castShadow = g.cast; g.im.receiveShadow = true; g.im.renderOrder = g.order; g.im.matrixAutoUpdate = false; g.im.$batchMesh = true; g.im.instanceMatrix.setUsage(THREE.DynamicDrawUsage); g.age = 0; }
+    if (g.im.parent !== scene) scene.add(g.im);
+    const arr = g.im.instanceMatrix.array;
+    for (let i = 0; i < g.n; i++) { const m = g.list[i]; m.updateWorldMatrix(true, false); arr.set(m.matrixWorld.elements, i * 16); }
+    g.im.count = g.n; g.im.instanceMatrix.clearUpdateRanges(); g.im.instanceMatrix.addUpdateRange(0, g.n * 16); g.im.instanceMatrix.needsUpdate = true;
+    if (g.age++ < I.warm) continue;
+    for (let i = 0; i < g.n; i++) { const m = g.list[i]; m.visible = false; I.hidden.add(m); }
+  }
+}
+
+if (typeof SCNFrame !== 'undefined' && SCNFrame.onUpdate) SCNFrame.onUpdate(v => { $scnBatchPump(); $scnInstPump(v); });
 // scenekit-materials 1/2: SCNMaterial, SCNMaterialProperty, textures from UIImage, and SceneKit shader modifiers converted to GLSL.
 // Reference: docs/compat/scenekit-materials.md. Seam (docs/compat/scenekit-graph.md): material.$three(opacity, vertexColors) →
 // THREE.Material kept in step; material.$addOwner(fn) → unsubscribe (fn() when the THREE object had to be replaced).
@@ -9662,11 +9917,16 @@ function $swImageInfo(x) {
   return { ui: base.$uiImage(), interp: base.$interp };
 }
 
-/** ImageRenderer: rendering a view to pixels is not supported on the web: uiImage is null (documented). */
+/** ImageRenderer: a DOM view cannot be turned into pixels synchronously, so a view that can draw itself provides
+ *  `$renderImage(scale)` → UIImage (a canvas drawing of its own layout: ShareCard does, Round 9B); any other view gives null. */
 class ImageRenderer {
-  constructor(o) { this.content = o?.content ?? null; this.scale = 1; this.proposedSize = null; }
-  get uiImage() { return null; }
-  get cgImage() { return null; }
+  constructor(o) { this.content = o?.content ?? null; this.scale = 1; this.proposedSize = null; this.$img = null; this.$imgScale = 0; }
+  get uiImage() {
+    if (typeof this.content?.$renderImage !== 'function') return null;
+    if (this.$img == null || this.$imgScale !== this.scale) { this.$img = this.content.$renderImage(this.scale) ?? null; this.$imgScale = this.scale; }
+    return this.$img;
+  }
+  get cgImage() { return this.uiImage?.cgImage ?? null; }
 }
 // SwiftUI's value and drawing types on the web: Color, Font, Angle, UnitPoint, EdgeInsets, gradients, Material, AnyShapeStyle,
 // StrokeStyle, FillStyle, Path, the Shape views, GraphicsContext (over Canvas 2D), Animation, AnyTransition, ContentTransition.
@@ -20723,6 +20983,7 @@ function T(s) {
   const row = Loc.table.get(s);
   if (row != null) return row[l.rawValue - 1];
   if (s.hasPrefix("AIR COMBO")) return T("AIR COMBO") + s.dropFirst("AIR COMBO".count);       // "AIR COMBO ×3"
+  if (s.hasPrefix("CHAIN x")) return T("CHAIN") + s.dropFirst("CHAIN".count);       // web (GAMEPLAY-10): "CHAIN x4" (the word in src/ui/WebLoc.ui.js)
   return s;
 }
 // MiniCourt.swift lines 13-246 → JS (Bruce Run web port)
@@ -25782,7 +26043,7 @@ class Scenery extends SwiftObject {
       case Place.comic: this.comicWorld(); break;
       case Place.lastRun: this.lastWorld(); break;
     }
-    this.lay({from: 0});
+    this.lay({from: 0}); $scnBatchLater(this.holder);      // (web: its still buildings merged per material in chunks, 43-scenekit-batch.js; one that is stood up again ahead leaves its chunk)
     if (DEBUG) {
       let nodes = 0, calls = 0, tris = 0, mats = new Set();
       this.root.enumerateHierarchy((n, _) => { const g = n.geometry; if (g == null || n.isHidden) return; nodes += 1; calls += g.elements.count; tris += g.elements.reduce((s, e) => s + e.primitiveCount, 0); for (const m of g.materials) { mats.insert(new ObjectIdentifier(m)); } });
@@ -30787,10 +31048,10 @@ class Obstacle {
 class WallZone extends Struct {      // a board to wall-run along; side is the outer lane it hangs beside
   constructor({side, z0, z1, y, gen = 0} = {}) { super(); this.side = side; this.z0 = z0; this.z1 = z1; this.y = y; this.gen = gen; }
 }
-class Orb { taken = false; sky = false; weave = 0; constructor(n, p) { this.node = n; this.p = p; } }      // weave: which weaving line it belongs to (0 none; GAMEPLAY-10 A2)
+class Orb { taken = false; sky = false; weave = 0; constructor(n, p) { this.node = n; this.p = p; if (n) n.$noBatch = true; } }      // weave: which weaving line it belongs to (0 none; GAMEPLAY-10 A2)
 /// One letter of the word he is spelling (`word` says which: his name, HANDSOME or LEGENDARY) and where in it the letter goes.
-class Letter { taken = false; constructor(w, i, n, p) { this.word = w; this.index = i; this.node = n; this.p = p; } }
-class Pickup { taken = false; constructor(k, n, p) { this.kind = k; this.node = n; this.p = p; } }
+class Letter { taken = false; constructor(w, i, n, p) { this.word = w; this.index = i; this.node = n; this.p = p; if (n) n.$noBatch = true; } }
+class Pickup { taken = false; constructor(k, n, p) { this.kind = k; this.node = n; this.p = p; if (n) n.$noBatch = true; } }
 class Hint extends Struct {
   constructor({z0, z1, text, gen = 0} = {}) { super(); this.z0 = z0; this.z1 = z1; this.text = text; this.gen = gen; }
 }
@@ -31170,7 +31431,7 @@ class World extends SwiftObject {
     const n = new SCNNode({geometry: g}); n.simdPosition = p; n.simdEulerAngles = V3(PI / 2, 0, 0); n.castsShadow = false; parent.addChildNode(n);
   }
   orb(parent, p) {
-    const n = new SCNNode({geometry: this.orbGeo}); n.simdPosition = p; n.castsShadow = false;
+    const n = new SCNNode({geometry: this.orbGeo}); n.simdPosition = p; n.castsShadow = false; $scnInstanced(n);      // (web: the coins in view drawn as one, 43-scenekit-batch.js)
     parent.addChildNode(n);
     const o = new Orb(n, p); this.orbs.append(o); return o;
   }
@@ -31499,7 +31760,7 @@ World.Door = class Door {
 };
 /// A stretch of course. after: the builder's state once this stretch was laid.
 World.Sec = class Sec extends Struct {
-  constructor({node, zEnd, gen = 0, after = null} = {}) { super(); this.node = node; this.zEnd = zEnd; this.gen = gen; this.after = after; }
+  constructor({node, zEnd, gen = 0, after = null} = {}) { super(); this.node = node; this.zEnd = zEnd; this.gen = gen; this.after = after; $scnBatchLater(node); }      // (web: the section's still meshes are merged a few frames later, 43-scenekit-batch.js)
 };
 // World.swift lines 663-1271 → JS (Bruce Run web port)
 
@@ -34007,7 +34268,7 @@ extend(World, class {
     for (let i = w; i < this.walls.count; i++) { this.walls[i].gen = this.serial; }
     for (let i = h; i < this.hints.count; i++) { this.hints[i].gen = this.serial; }
     for (let i = s; i < this.sections.count; i++) { this.sections[i].gen = this.serial; }
-    for (const o of this.obstacles) { if (!(o.gen === 0)) continue; o.gen = this.serial; }
+    for (const o of this.obstacles) { if (!(o.gen === 0)) continue; o.gen = this.serial; if (o.node) o.node.$noBatch = true; }      // ($noBatch, web: what moves stays out of the static batches, 43-scenekit-batch.js)
     if (this.sections.count > s && this.warpLeft <= 0 && !this.afterWarp) { this.sections[this.sections.count - 1].after = [this.cursorZ, this.cursorY, this.count, this.freeLane, this.nextPower, this.lastPower, this.nextLetter, this.letterCursor, this.warpCheck, this.nextDoor]; }
   }
 
@@ -35681,7 +35942,7 @@ class HUDView extends View {
         })(),
         (() => {                                                        // a move he has not found yet, the first time it can be done
           const m = state.moveTip;
-          return m != null ? new StuntTipView({move: m}).padding('top', state.hint == null ? 30 : 10).transition(AnyTransition.scale({scale: 0.7}).combined({with: AnyTransition.opacity})).allowsHitTesting(false) : null;
+          return m != null ? new StuntTipView({move: m, keys: $webInput.keys}).padding('top', state.hint == null ? 30 : 10).transition(AnyTransition.scale({scale: 0.7}).combined({with: AnyTransition.opacity})).allowsHitTesting(false) : null;
         })(),
         new Spacer(),
         new VStack({spacing: 4}, () => [
@@ -37892,9 +38153,9 @@ extend(Color, class {
 
 /// The card that teaches a move in the middle of a run.
 class StuntTipView extends View {
-  constructor({move} = {}) {
+  constructor({move, keys} = {}) {
     super();
-    this.move = move;
+    this.move = move; this.keys = keys;      // keys (web, Round 9B): keyboard wording or swipes, a prop so the card redraws when it changes
   }
   get body() {
     return new VStack({spacing: 6}, () => [
@@ -37906,7 +38167,7 @@ class StuntTipView extends View {
         ]),
         new Text(`+${this.move.points}`).font(Font.system({size: 15, weight: 'black', design: 'rounded'})).foregroundStyle(gold).padding('leading', 4),
       ]),
-      new Text(T(this.move.how)).font(Font.system({size: 14, weight: 'bold', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.92)).multilineTextAlignment('center'),
+      new Text($webHint(T(this.move.how))).font(Font.system({size: 14, weight: 'bold', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.92)).multilineTextAlignment('center'),
     ])
     .padding('horizontal', 18).padding('vertical', 12)
     .background(Color.black.opacity(0.62), {in: new RoundedRectangle({cornerRadius: 18})}).overlay(new RoundedRectangle({cornerRadius: 18}).stroke(gold, {lineWidth: 2}))
@@ -37927,7 +38188,7 @@ class MovesCard extends View {
               .background(done ? new AnyShapeStyle(gold) : new AnyShapeStyle(Color.white.opacity(0.12)), {in: new RoundedRectangle({cornerRadius: 9})}),
             new VStack({alignment: 'leading', spacing: 2}, () => [
               new HStack({spacing: 6}, () => [new Text(T(m.name)).font(Font.system({size: 14, weight: 'black', design: 'rounded'})).foregroundStyle(Color.white), new Text(`+${m.points}`).font(Font.system({size: 12, weight: 'heavy', design: 'rounded'})).foregroundStyle(gold)]),
-              new Text(T(m.how)).font(Font.system({size: 12, weight: 'semibold', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.75)).fixedSize({horizontal: false, vertical: true}),
+              new Text($webHint(T(m.how))).font(Font.system({size: 12, weight: 'semibold', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.75)).fixedSize({horizontal: false, vertical: true}),
             ]),
             new Spacer({minLength: 0}),
             done ? new Image({systemName: "checkmark.seal.fill"}).foregroundStyle(gold) : null,
@@ -39009,10 +39270,42 @@ class WebLayer extends View {
   }
 }
 
-/// The run's first lessons say SWIPE: on a keyboard (in English) they name the keys instead.
+/// Keys or swipes (Round 9B): a fine pointer (mouse, trackpad) and no touch seen yet → the lessons name the keys. The first touch
+/// turns the swipe wording back on; a game key pressed afterwards (on a laptop with a touch screen) turns the keys back on.
+const $webInput = {
+  touched: false,
+  fine: (() => { try { return matchMedia('(pointer: fine)').matches; } catch { return false; } })(),
+  get keys() { return this.fine && !this.touched; },
+  set(touched) { if (touched === this.touched) return; this.touched = touched; $web.changed(); },
+};
+if (typeof window !== 'undefined') {
+  const touch = () => { $webInput.set(true); };
+  window.addEventListener('touchstart', touch, {passive: true, capture: true});
+  window.addEventListener('pointerdown', e => { if (e.pointerType === 'touch' || e.pointerType === 'pen') touch(); }, {passive: true, capture: true});
+  window.addEventListener('keydown', e => { if ($webInput.touched && $webInput.fine && /^(Arrow|Key[WASD]$|Space$)/.test(e.code)) $webInput.set(false); }, {capture: true});
+}
+/// The swipe wording (English keys of Loc.table) and what a keyboard says instead (keys of WebLoc.ui.js).
+const $WEB_KEY_HINTS = [
+  ["SWIPE UP TO JUMP", "↑ / SPACE TO JUMP"], ["SWIPE DOWN TO SLIDE", "↓ / S TO SLIDE"], ["SWIPE  →", "CHANGE LANE  →"], ["←  SWIPE", "←  CHANGE LANE"],
+  ["JUMP THE GAP", "JUMP THE GAP  ↑"],
+  ["SWIPE LEFT", "← LEFT"], ["SWIPE RIGHT", "→ RIGHT"], ["SWIPE UP: JUMP", "↑ / SPACE: JUMP"], ["SWIPE DOWN: SLIDE", "↓ / S: SLIDE"],      // the controls demo (Shopping.ui.js)
+  ["Swipe sideways in the air", "In the air: ← or →"],                                                                     // the stunt tips (Moves.swift)
+  ["In one jump, swipe sideways and up: a twist and a flip at once", "In one jump, ← or → and then ↑: a twist and a flip at once"],
+  ["Swipe down in the air: you dive and land rolling", "In the air, ↓ or S: you dive and land rolling"],
+  ["Swipe up while you slide", "↑ or Space while you slide"],
+  ["Swipe up (or away from the wall) while you wall-run", "↑ (or the arrow away from the wall) while you wall-run"],
+];
+let $webKeyMap = null, $webKeyLang = null;
+/// The run's lessons and the stunt tips say SWIPE: on a keyboard they name the keys instead. Takes the text as shown (already
+/// through T(), or the English key) and gives the keyboard text in the same language.
 function $webHint(h) {
-  if (WebUI.touch || Loc.lang !== Lang.en) return h;
-  return h === "SWIPE UP TO JUMP" ? "↑ OR SPACE TO JUMP" : h === "SWIPE DOWN TO SLIDE" ? "↓ OR S TO SLIDE" : h;
+  if (h == null || !$webInput.keys) return h;
+  const l = Loc.lang;
+  if ($webKeyMap == null || $webKeyLang !== l) {
+    $webKeyMap = new Map(); $webKeyLang = l;
+    for (const [swipe, key] of $WEB_KEY_HINTS) { $webKeyMap.set(swipe, T(key)); $webKeyMap.set(T(swipe), T(key)); }
+  }
+  return $webKeyMap.get(h) ?? h;
 }
 
 /// A key cap.
@@ -39302,7 +39595,7 @@ const $Save = {
     if ($store.$persistent) return;
     try { if (sessionStorage.getItem('br.noteShown')) return; sessionStorage.setItem('br.noteShown', '1'); } catch {}
     const n = document.createElement('div'); n.className = 'br-note'; n.setAttribute('role', 'status');
-    n.textContent = 'This window can’t keep your progress (private browsing, or the browser’s storage is off). Play in a normal window to keep your coins and unlocks.';
+    n.textContent = T("This window can't keep your progress (private browsing, or the browser's storage is off). Play in a normal window to keep your coins and unlocks.");
     n.onclick = () => n.remove(); document.body.appendChild(n); setTimeout(() => n.remove(), 9000);
   },
   persisted: null,
@@ -39468,7 +39761,110 @@ class ShareCard extends View {
   static render(card) {
     const r = new ImageRenderer({content: card}); r.scale = 3; return r.uiImage;
   }
+
+  /// Web (Round 9B): ImageRenderer cannot turn a DOM view into pixels, so the card draws itself on a canvas: the same layout as `body`
+  /// (same data, fonts, colours and sizes), in points × scale. The picture is painted again when the city card or the photo arrives.
+  $renderImage(scale) {
+    const W = 360, H = 450, city = CityCards.image(this.place), photo = this.photo;
+    const name = Profile.name, theme = T(Theme.all[max(0, min(Theme.all.count - 1, this.place))].name);
+    const date = new Date().formatted({date: 'abbreviated', time: 'omitted'});
+    // Vertical space: the iPhone card is tight (with NEW BEST! and his name it overflows 450 a little), so the gap above the photo gives
+    // way first (to 8), then the photo (to 96).
+    const LH = 1.18, topH = 16 + 30 * LH + 128 + (name != null ? 6 + 24 * LH : 0) + 10 + 12 * LH + (this.newBest ? 34 + 2 : 8) + 60 * LH - 4 + 11 * LH + 12 + 15 * LH + 6 + 12 * LH;
+    const bottomH = 22 * LH + 2 + 10 * LH + 16, room = H - bottomH - 8;
+    const gapWanted = name == null ? 64 : 30, gap = max(8, min(gapWanted, room - topH)), badge = max(96, min(128, 128 - (topH + gap - room)));
+    const cg = $cgDerive([city?.cgImage, photo?.cgImage], W * scale, H * scale, g => {
+      g.scale(scale, scale);
+      const lin = (y0, y1, stops) => { const gr = g.createLinearGradient(0, y0, 0, y1); stops.forEach((c, i) => gr.addColorStop(i / (stops.length - 1), c.css)); return gr; };
+      const fill = (x, y, w, h, img) => {      // scaledToFill + clipped
+        const el = img?.cgImage?.$el; if (el == null) return;
+        const iw = img.cgImage.width, ih = img.cgImage.height, k = max(w / iw, h / ih), dw = iw * k, dh = ih * k;
+        g.drawImage(el, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+      };
+      const text = (s, font, style, y, o = {}) => {      // y: top of the line box; returns its bottom
+        g.save();
+        g.font = font.css; g.textAlign = 'center'; g.textBaseline = 'middle';
+        if ('letterSpacing' in g) g.letterSpacing = `${o.tracking ?? 0}px`;
+        const lh = font.size * LH, maxW = o.maxWidth ?? W - 40;
+        const w = g.measureText(s).width, k = w > maxW ? max(o.minScale ?? 1, maxW / w) : 1;
+        g.translate(W / 2, y + lh / 2); g.scale(k, k);
+        if (o.shadow) { g.shadowColor = o.shadow.color; g.shadowOffsetX = o.shadow.x * scale; g.shadowOffsetY = o.shadow.y * scale; g.shadowBlur = (o.shadow.blur ?? 0) * scale; }
+        g.fillStyle = typeof style === 'function' ? style(lh * k) : style.css ?? style;
+        g.fillText(s, (o.tracking ?? 0) / 2, 0, o.minScale == null ? maxW : undefined);
+        g.restore();
+        return y + lh;
+      };
+      const icon = (n, x, y, size, color) => { const d = $SF_ICONS[n]; if (!d) return; g.save(); g.translate(x, y); g.scale(size / 256, size / 256); g.fillStyle = color.css; g.fill(new Path2D(d)); g.restore(); };
+
+      g.fillStyle = lin(0, H, [hex(0x24143e), hex(0x0c0818)]); g.fillRect(0, 0, W, H);
+      if (city != null) {
+        g.save(); g.beginPath(); g.rect(0, 0, W, 220); g.clip(); fill(0, 0, W, 220, city); g.restore();
+        g.fillStyle = lin(0, 220, [Color.black.opacity(0.15), hex(0x1c1032)]); g.fillRect(0, 0, W, 220);
+      }
+      let y = 16;
+      y = text("BRUCE RUN", display(30), lh => lin(-lh / 2, lh / 2, [Color.white, gold]), y, {shadow: {color: Color.black.opacity(0.7).css, x: 2, y: 3}});
+      y += gap;
+      const R = badge / 2, cx = W / 2, cy = y + R;      // the badge: his photo in a gold ring
+      g.save(); g.shadowColor = gold.opacity(0.5).css; g.shadowBlur = badge * 0.08 * 2 * scale; g.fillStyle = hex(0x1c1032).css;
+      g.beginPath(); g.arc(cx, cy, R, 0, Math.PI * 2); g.fill(); g.restore();
+      g.save(); g.beginPath(); g.arc(cx, cy, R, 0, Math.PI * 2); g.clip();
+      if (photo != null) fill(cx - R, cy - R, 2 * R, 2 * R, photo); else icon("person.crop.circle.fill", cx - R, cy - R, 2 * R, Color.white.opacity(0.4));
+      g.restore();
+      g.save(); g.lineWidth = max(2, badge * 0.035); g.strokeStyle = lin(cy - R, cy + R, [Color.white, gold, accent]);
+      g.beginPath(); g.arc(cx, cy, R - g.lineWidth / 2, 0, Math.PI * 2); g.stroke(); g.restore();
+      y = cy + R;
+      if (name != null) y = text(name, display(24), Color.white, y + 6, {maxWidth: W - 48, minScale: 0.6});
+      y = text(theme, Font.system({size: 12, weight: 'black', design: 'rounded'}), Color.white.opacity(0.8), y + 10, {tracking: 2});
+      if (this.newBest) {
+        const f = display(16), s = T("NEW BEST!"); g.font = f.css; const w = g.measureText(s).width + 28, top = y + 8;
+        g.fillStyle = gold.css; g.beginPath(); g.roundRect(W / 2 - w / 2, top, w, 26, 13); g.fill();
+        text(s, f, ink, top + 13 - f.size * LH / 2);
+        y = top + 26;
+      }
+      y = text(`${this.score}`, display(60), lh => lin(-lh / 2, lh / 2, [gold, accent]), y + (this.newBest ? 2 : 8), {maxWidth: W - 40, minScale: 0.5});
+      y = text(T("DISTANCE"), Font.system({size: 11, weight: 'black', design: 'rounded'}), Color.white.opacity(0.6), y - 4, {tracking: 4});
+      {      // coins and the outfit, as labels (icon + text) side by side
+        const f = Font.system({size: 15, weight: 'heavy', design: 'rounded'}), items = [];
+        if (this.coins >= 0) items.push(["circle.circle.fill", `${this.coins}`]);
+        if (this.outfit !== Outfit.none) items.push([this.outfit.symbol, T(this.outfit.name)]);
+        g.font = f.css; const ic = 17, gap = 6, sp = 16;
+        const ws = items.map(([, s]) => ic + gap + g.measureText(s).width), total = ws.reduce((a, b) => a + b, 0) + sp * max(0, items.length - 1);
+        const k = total > W - 32 ? (W - 32) / total : 1, top = y + 12, mid = top + f.size * LH / 2;
+        let x = W / 2 - total * k / 2;
+        items.forEach(([n, s], i) => {
+          g.save(); g.translate(x, mid); g.scale(k, k);
+          icon(n, 0, -ic / 2, ic, Color.white);
+          g.font = f.css; g.fillStyle = Color.white.css; g.textAlign = 'left'; g.textBaseline = 'middle'; g.fillText(s, ic + gap, 0);
+          g.restore(); x += (ws[i] + sp) * k;
+        });
+        y = top + f.size * LH;
+      }
+      text(this.best, Font.system({size: 12, weight: 'heavy', design: 'rounded'}), gold.opacity(0.9), y + 6);
+      const fd = Font.system({size: 10, weight: 'bold', design: 'rounded'}), yd = H - 16 - fd.size * LH;
+      text(date, fd, Color.white.opacity(0.5), yd);
+      text(T("Can you beat me?"), display(22), Color.white, yd - 2 - 22 * LH);
+    });
+    return new UIImage({cgImage: cg, scale: scale});
+  }
 }
+
+/// Web (Round 9B): the share sheet. The card as a PNG through the Web Share API where it can carry files (phones, Chromebooks),
+/// else the PNG is downloaded.
+WebHooks.share = items => {
+  const img = items.find(x => x instanceof UIImage); if (img == null || img.cgImage == null) return;
+  const canvas = img.cgImage.$canvas(), fileName = 'bruce-run-card.png';
+  canvas.toBlob(async blob => {
+    if (blob == null) return;
+    try {
+      const file = new File([blob], fileName, {type: 'image/png'});
+      if (navigator.canShare?.({files: [file]})) { await navigator.share({files: [file]}); return; }
+    } catch (e) { if (e?.name === 'AbortError') return; console.warn('share', e); }
+    const a = document.createElement('a'), href = globalThis.URL.createObjectURL(blob);
+    a.href = href; a.download = fileName; a.style.display = 'none'; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => globalThis.URL.revokeObjectURL(href), 10000);
+    WebHooks.$lastShare = {downloaded: fileName, bytes: blob.size};      // tests
+  }, 'image/png');
+};
 // Shopping.swift (SwiftUI views, lines 7-19, 74-87, 90-103, 106-116, 120-352, 356-399, 402-415, 418-432, 435-442) → JS (Bruce Run web port)
 
 // The screens of the coin economy (Shop.swift): the wallet shown on the menu and in Settings, the first-launch guide that ends with
@@ -39809,7 +40205,7 @@ class SwipeDemo extends View {
               .offset({x: dir.width * 50 * (u * 1.4 - 0.4), y: dir.height * 40 * (u * 1.4 - 0.4) + 20})
               .opacity(u < 0.75 ? 1 : 0),
             new Spacer(),
-            new Text([T("SWIPE LEFT"), T("SWIPE RIGHT"), T("SWIPE UP: JUMP"), T("SWIPE DOWN: SLIDE")][act])
+            new Text($webHint([T("SWIPE LEFT"), T("SWIPE RIGHT"), T("SWIPE UP: JUMP"), T("SWIPE DOWN: SLIDE")][act]))
               .font(Font.system({size: 13, weight: 'black', design: 'rounded'})).tracking(1).foregroundStyle(ink)
               .padding('horizontal', 12).frame({height: 28}).background(gold, {in: new Capsule()}).padding('bottom', 12),
           ];
@@ -40399,6 +40795,140 @@ class UpgradesCard extends View {
   }
 }
 Bindings(UpgradesCard, ['pending']);
+// Web-only translations (Round 9B; no Swift original). Loc.js is generated from the Swift table by tools/convert_loc.py, so the text the
+// web port added (the tour, the web rows of OPTIONS, the save sheet, the laptop key hints, GAMEPLAY-10's new words) lives here and is
+// merged into Loc.table when the bundle loads. Same shape as Loc.table: English key → [中文, 日本語, 한국어, Español].
+// tools: node work/r9b/missing.mjs lists every T("…") literal that has no row in either table.
+
+const $WEB_LOC = [
+  // GAMEPLAY-10 (Round 8): the new tricks, the HUD, the results, the menu buttons, the practice picker
+  ["THREAD", ["穿针!", "糸通し!", "실 꿰기!", "¡ENHEBRADO!"]],
+  ["CHAIN", ["连招", "チェーン", "체인", "CADENA"]],
+  ["SKILL", ["技巧", "スキル", "스킬", "HABILIDAD"]],
+  ["BEST!", ["最佳!", "ベスト!", "최고!", "¡RÉCORD!"]],
+  ["%d close calls · %d threads · best chain x%d", ["好险 %d 次 · 穿针 %d 次 · 最长连招 x%d", "ヒヤリ %d回 · 糸通し %d回 · 最長チェーン x%d", "위기 탈출 %d번 · 실 꿰기 %d번 · 최고 체인 x%d", "%d sustos · %d enhebrados · mejor cadena x%d"]],
+  ["SAME RUN", ["同一赛道", "同じコース", "같은 코스", "MISMA RUTA"]],
+  ["PRACTICE", ["练习", "練習", "연습", "PRÁCTICA"]],
+  ["nothing saved", ["不保存", "記録なし", "기록 안 됨", "no se guarda"]],
+  ["RESTART", ["重来", "やり直し", "다시", "REINICIAR"]],
+  ["GO", ["出发!", "スタート!", "출발!", "¡VAMOS!"]],
+  ["START", ["起步", "スタート", "출발", "INICIO"]],
+  ["CRUISE", ["巡航", "巡航", "순항", "CRUCERO"]],
+  ["TOP", ["极速", "最高速", "최고 속도", "A TOPE"]],
+  ["No coins, nothing saved. Speeds in km/h. R restarts.", ["没有金币，也不保存。速度单位 km/h。按 R 重来。", "コインなし、記録なし。速度は km/h。R でやり直し。", "코인 없음, 기록도 안 됨. 속도는 km/h. R로 다시 시작.", "Sin monedas, nada se guarda. Velocidad en km/h. R reinicia."]],
+
+  // the run's hints on a laptop (Web.ui.js $webHint: the swipe wording swapped for keys)
+  ["↑ / SPACE TO JUMP", ["↑ / 空格 跳跃", "↑ / スペースでジャンプ", "↑ / 스페이스로 점프", "↑ / ESPACIO PARA SALTAR"]],
+  ["↓ / S TO SLIDE", ["↓ / S 滑铲", "↓ / S でスライド", "↓ / S로 슬라이드", "↓ / S PARA BARRERTE"]],
+  ["CHANGE LANE  →", ["换道  →", "レーン変更  →", "차선 변경  →", "CAMBIA DE CARRIL  →"]],
+  ["←  CHANGE LANE", ["←  换道", "←  レーン変更", "←  차선 변경", "←  CAMBIA DE CARRIL"]],
+  ["JUMP THE GAP  ↑", ["跳过缺口  ↑", "すき間を飛べ  ↑", "틈을 뛰어넘어  ↑", "SALTA EL HUECO  ↑"]],
+  ["← LEFT", ["← 向左", "← 左へ", "← 왼쪽", "← IZQUIERDA"]],
+  ["→ RIGHT", ["→ 向右", "→ 右へ", "→ 오른쪽", "→ DERECHA"]],
+  ["↑ / SPACE: JUMP", ["↑ / 空格：跳", "↑ / スペース：ジャンプ", "↑ / 스페이스: 점프", "↑ / ESPACIO: SALTAR"]],
+  ["↓ / S: SLIDE", ["↓ / S：滑铲", "↓ / S：スライド", "↓ / S: 슬라이드", "↓ / S: DESLIZAR"]],
+  ["In the air: ← or →", ["在空中按 ← 或 →", "空中で ← か →", "공중에서 ← 또는 →", "En el aire: ← o →"]],
+  ["In one jump, ← or → and then ↑: a twist and a flip at once", ["同一跳里按 ← 或 →，再按 ↑：转体加空翻一起来", "1回のジャンプで ← か →、そして ↑：ひねりと宙返りを同時に", "한 번 점프에서 ← 또는 →, 그다음 ↑: 회전과 공중제비를 한 번에", "En un salto, ← o → y luego ↑: giro y mortal a la vez"]],
+  ["In the air, ↓ or S: you dive and land rolling", ["在空中按 ↓ 或 S：俯冲落地再翻滚", "空中で ↓ か S：急降下して転がって着地", "공중에서 ↓ 또는 S: 다이브 후 굴러서 착지", "En el aire, ↓ o S: caes en picado y aterrizas rodando"]],
+  ["↑ or Space while you slide", ["滑铲时按 ↑ 或空格", "スライディング中に ↑ かスペース", "슬라이딩 중에 ↑ 또는 스페이스", "↑ o Espacio mientras te deslizas"]],
+  ["↑ (or the arrow away from the wall) while you wall-run", ["跑墙时按 ↑（或背离墙的方向键）", "壁走り中に ↑（または壁と反対の矢印）", "벽 달리기 중 ↑ (또는 벽 반대쪽 화살표)", "↑ (o la flecha contraria a la pared) mientras corres por ella"]],
+
+  // ABOUT
+  ["GET THE IPHONE APP", ["下载 iPhone 版", "iPhone 版を入手", "iPhone 앱 받기", "CONSIGUE LA APP DE IPHONE"]],
+  ["Bruce Run on the App Store: free", ["App Store 上的 Bruce Run：免费", "App Store の Bruce Run：無料", "App Store의 Bruce Run: 무료", "Bruce Run en la App Store: gratis"]],
+
+  // the tour and the controls (Web.ui.js)
+  ["Swipe left or right: change lane", ["左右滑：换道", "左右にスワイプ：レーン変更", "좌우로 스와이프: 차선 변경", "Desliza a los lados: cambia de carril"]],
+  ["Swipe up or tap: jump", ["上滑或点一下：跳", "上にスワイプかタップ：ジャンプ", "위로 스와이프 또는 탭: 점프", "Desliza arriba o toca: salta"]],
+  ["Swipe down: slide", ["下滑：滑铲", "下にスワイプ：スライド", "아래로 스와이프: 슬라이드", "Desliza abajo: bárrete"]],
+  ["The pause button, top right", ["暂停键在右上角", "一時停止は右上", "일시정지는 오른쪽 위", "La pausa, arriba a la derecha"]],
+  ["Change lane", ["换道", "レーン変更", "차선 변경", "Cambiar de carril"]],
+  ["Jump", ["跳", "ジャンプ", "점프", "Saltar"]],
+  ["Slide", ["滑铲", "スライド", "슬라이드", "Barrerse"]],
+  ["Run / the main button", ["开跑 / 主按钮", "スタート / メインのボタン", "달리기 / 메인 버튼", "Correr / el botón principal"]],
+  ["Pause, back, close", ["暂停、返回、关闭", "ポーズ・戻る・閉じる", "일시정지, 뒤로, 닫기", "Pausa, volver, cerrar"]],
+  ["Sound on or off", ["声音开关", "サウンドのオン・オフ", "소리 켜기/끄기", "Sonido sí o no"]],
+  ["LET'S RUN!", ["开跑吧!", "走ろう!", "달리자!", "¡A CORRER!"]],
+  ["HOW TO MOVE", ["怎么跑", "操作方法", "조작법", "CÓMO MOVERSE"]],
+  ["Bruce runs by himself. You swipe.", ["Bruce 自己会跑，你负责滑。", "Bruce は勝手に走る。君はスワイプするだけ。", "Bruce는 알아서 달려. 넌 스와이프만 해.", "Bruce corre solo. Tú deslizas."]],
+  ["Bruce runs by himself. You steer with the keys.", ["Bruce 自己会跑，你用键盘指挥。", "Bruce は勝手に走る。君はキーで操るだけ。", "Bruce는 알아서 달려. 넌 키보드로 조종해.", "Bruce corre solo. Tú lo guías con las teclas."]],
+  ["THE MENU", ["主菜单", "メニュー", "메뉴", "EL MENÚ"]],
+  ["Everything around Bruce before a run.", ["开跑前，Bruce 身边的一切。", "走る前、Bruce のまわりにあるもの全部。", "달리기 전, Bruce 주변의 모든 것.", "Todo lo que rodea a Bruce antes de correr."]],
+  ["TAP TO RUN (or Enter) starts a run. Coins you pick up buy everything else.", ["点「点击开跑」（或按 Enter）开始。捡到的金币能买其他所有东西。", "「タップでスタート」（か Enter）で走り出す。拾ったコインで何でも買える。", "「탭해서 달리기」(또는 Enter)로 시작. 주운 코인으로 다른 건 다 살 수 있어.", "TOCA PARA CORRER (o Enter) empieza. Las monedas que recoges lo compran todo."]],
+  ["SHOP: new cities and worlds, outfits, upgrades and photo boxes.", ["商店：新城市和新世界、套装、升级和照片盒。", "ショップ：新しい都市と世界、衣装、強化、フォトボックス。", "상점: 새 도시와 월드, 의상, 업그레이드, 포토 박스.", "TIENDA: ciudades y mundos nuevos, atuendos, mejoras y cajas de fotos."]],
+  ["PHOTOS: his gallery. RANKS: your best runs.", ["照片：他的相册。排行：你的最佳成绩。", "写真：彼のギャラリー。ランク：君のベストラン。", "사진: 그의 갤러리. 랭킹: 너의 최고 기록.", "FOTOS: su galería. RANKING: tus mejores carreras."]],
+  ["FAST MODE and MINI GAMES open after a few runs.", ["跑几次之后会解锁极速模式和小游戏。", "何回か走ると高速モードとミニゲームが開く。", "몇 번 달리면 빠른 모드와 미니 게임이 열려.", "El MODO RÁPIDO y los MINIJUEGOS se abren tras unas carreras."]],
+  ["Top left: OPTIONS (sound, language, graphics, full screen). Top right: about the maker.", ["左上：选项（声音、语言、画质、全屏）。右上：关于作者。", "左上：オプション（サウンド・言語・画質・全画面）。右上：作者について。", "왼쪽 위: 옵션(소리, 언어, 그래픽, 전체 화면). 오른쪽 위: 만든 사람.", "Arriba a la izquierda: OPCIONES (sonido, idioma, gráficos, pantalla completa). Arriba a la derecha: el creador."]],
+  ["PLAY IT SMOOTH", ["流畅地玩", "なめらかに遊ぼう", "부드럽게 즐기기", "QUE VAYA FLUIDO"]],
+  ["BEST ON A CHROMEBOOK", ["Chromebook 上这样玩", "Chromebook でベストに", "Chromebook에서 최고로", "LO MEJOR EN CHROMEBOOK"]],
+  ["The game is 3D: give it room to run.", ["这是 3D 游戏：给它留点空间。", "3D ゲームだから、余裕をあげて。", "3D 게임이야: 여유를 좀 줘.", "El juego es 3D: dale espacio para correr."]],
+  ["Plug in the charger: on battery a Chromebook slows itself down.", ["插上充电器：用电池时 Chromebook 会自己变慢。", "充電器をつなごう：バッテリーだと Chromebook は遅くなる。", "충전기를 꽂아: 배터리로는 Chromebook이 느려져.", "Enchufa el cargador: con batería el Chromebook va más lento."]],
+  ["Hold the phone upright and close other tabs.", ["竖着拿手机，关掉其他标签页。", "スマホは縦に持って、ほかのタブは閉じよう。", "폰을 세로로 들고 다른 탭은 닫아.", "Sujeta el móvil en vertical y cierra otras pestañas."]],
+  ["Play in full screen (the full-screen key, or F11 on a keyboard), and close other tabs.", ["全屏玩（按全屏键，或键盘上的 F11），并关掉其他标签页。", "全画面で遊ぼう（全画面キーかキーボードの F11）。ほかのタブは閉じて。", "전체 화면으로 즐겨(전체 화면 키 또는 키보드의 F11). 다른 탭은 닫고.", "Juega en pantalla completa (la tecla de pantalla completa, o F11) y cierra otras pestañas."]],
+  ["Play in full screen (F11, or the button below), and close other tabs.", ["全屏玩（F11，或下面的按钮），并关掉其他标签页。", "全画面で遊ぼう（F11 か下のボタン）。ほかのタブは閉じて。", "전체 화면으로 즐겨(F11 또는 아래 버튼). 다른 탭은 닫고.", "Juega en pantalla completa (F11, o el botón de abajo) y cierra otras pestañas."]],
+  ["Hot or choppy? OPTIONS → Graphics → Battery saver.", ["发烫或卡顿？选项 → 画质 → 省电。", "熱い？カクカク？オプション → 画質 → 省電力。", "뜨겁거나 끊기면? 옵션 → 그래픽 → 배터리 절약.", "¿Se calienta o va a saltos? OPCIONES → Gráficos → Ahorro."]],
+  ["Keep Chrome up to date, with “Use graphics acceleration” on (Settings → System).", ["保持 Chrome 为最新，并打开“使用图形加速”（设置 → 系统）。", "Chrome は最新に。「グラフィック アクセラレーションを使用する」をオンに（設定 → システム）。", "Chrome을 최신으로, '그래픽 가속 사용'은 켜 둬(설정 → 시스템).", "Mantén Chrome al día, con «Usar aceleración gráfica» activado (Configuración → Sistema)."]],
+  ["EXIT FULL SCREEN", ["退出全屏", "全画面をやめる", "전체 화면 끝내기", "SALIR DE PANTALLA COMPLETA"]],
+  ["FULL SCREEN", ["全屏", "全画面", "전체 화면", "PANTALLA COMPLETA"]],
+  ["BATTERY SAVER ✓", ["省电模式 ✓", "バッテリー節約 ✓", "배터리 절약 ✓", "AHORRO DE BATERÍA ✓"]],
+  ["ON YOUR IPHONE", ["在你的 iPhone 上", "iPhone で", "iPhone에서", "EN TU IPHONE"]],
+  ["Bruce Run is an iPhone app first: the smoothest way to play, with haptics too.", ["Bruce Run 首先是 iPhone 游戏：玩起来最流畅，还有震动反馈。", "Bruce Run はもともと iPhone アプリ。いちばんなめらかで、振動もある。", "Bruce Run은 원래 iPhone 앱이야: 가장 부드럽고 진동도 있어.", "Bruce Run es ante todo una app de iPhone: va más fluida y hasta vibra."]],
+  ["Free on the App Store.", ["App Store 免费下载。", "App Store で無料。", "App Store에서 무료.", "Gratis en la App Store."]],
+  ["Your runs and coins here stay in this browser.", ["你在这里的成绩和金币留在这个浏览器里。", "ここでの記録とコインはこのブラウザに残る。", "여기서의 기록과 코인은 이 브라우저에 남아.", "Tus carreras y monedas se quedan en este navegador."]],
+
+  // OPTIONS, the web rows (Web.ui.js)
+  ["Fills the screen. The full-screen key (or F11) does it too.", ["铺满屏幕。全屏键（或 F11）也可以。", "画面いっぱいに。全画面キー（か F11）でも OK。", "화면을 꽉 채워. 전체 화면 키(또는 F11)도 돼.", "Llena la pantalla. La tecla de pantalla completa (o F11) también."]],
+  ["Fills the screen. F11 does it too; Esc leaves.", ["铺满屏幕。F11 也可以；Esc 退出。", "画面いっぱいに。F11 でも OK、Esc で戻る。", "화면을 꽉 채워. F11도 되고, Esc로 나가.", "Llena la pantalla. F11 también; Esc para salir."]],
+  ["CONTROLS", ["操作", "操作", "조작", "CONTROLES"]],
+  ["Swipes, taps, the pause button", ["滑动、点击、暂停键", "スワイプ、タップ、一時停止ボタン", "스와이프, 탭, 일시정지 버튼", "Deslizar, tocar, el botón de pausa"]],
+  ["The keys, the mouse and the trackpad", ["键盘、鼠标和触控板", "キー、マウス、トラックパッド", "키보드, 마우스, 트랙패드", "Las teclas, el ratón y el panel táctil"]],
+  ["HOW TO PLAY", ["怎么玩", "遊び方", "플레이 방법", "CÓMO JUGAR"]],
+  ["The short guide from the first visit", ["第一次来时的小指南", "最初に見た短いガイド", "처음 왔을 때 본 짧은 안내", "La guía corta de la primera visita"]],
+  ["SAVE & MOVE PROGRESS", ["保存和转移进度", "進行状況の保存と引っ越し", "진행 저장 & 옮기기", "GUARDAR Y LLEVAR EL PROGRESO"]],
+  ["Saved in this browser. A save code takes it to another computer.", ["保存在这个浏览器里。用存档码可以带到另一台电脑。", "このブラウザに保存。セーブコードで別のパソコンへ。", "이 브라우저에 저장돼. 저장 코드로 다른 컴퓨터에 옮겨.", "Se guarda en este navegador. Un código lo lleva a otro ordenador."]],
+  ["Auto", ["自动", "自動", "자동", "Auto"]],
+  ["High", ["高", "高", "높음", "Alta"]],
+  ["Balanced", ["均衡", "バランス", "균형", "Media"]],
+  ["Battery saver", ["省电", "省電力", "배터리 절약", "Ahorro"]],
+  ["GRAPHICS", ["画质", "画質", "그래픽", "GRÁFICOS"]],
+  ["Picks the best picture your computer keeps smooth.", ["选你的电脑能流畅跑的最好画面。", "パソコンがなめらかに動かせるいちばんの画質を選ぶ。", "컴퓨터가 부드럽게 돌릴 수 있는 최고 화질을 골라.", "Elige la mejor imagen que tu ordenador mueve con fluidez."]],
+  ["The full iPhone picture. Needs a fast computer.", ["完整的 iPhone 画面。需要快一点的电脑。", "iPhone と同じフル画質。速いパソコン向け。", "iPhone 그대로의 화질. 빠른 컴퓨터가 필요해.", "La imagen completa del iPhone. Pide un ordenador rápido."]],
+  ["A lighter picture that stays smooth.", ["画面轻一点，保持流畅。", "軽めの画質で、なめらかに。", "가벼운 화질로 부드럽게.", "Una imagen más ligera que va fluida."]],
+  ["30 fps and the lightest picture: cooler and longer on battery.", ["30 帧和最轻的画面：不烫，电池更耐用。", "30 fps と最軽量の画質：熱くならず、電池も長持ち。", "30fps와 가장 가벼운 화질: 덜 뜨겁고 배터리도 오래가.", "30 fps y la imagen más ligera: más fresco y más batería."]],
+
+  // the save sheet (Save.ui.js)
+  ["That is not a Bruce Run save code (it starts with BRUCE1-).", ["这不是 Bruce Run 存档码（它以 BRUCE1- 开头）。", "Bruce Run のセーブコードじゃないよ（BRUCE1- で始まる）。", "Bruce Run 저장 코드가 아니야 (BRUCE1-로 시작해).", "Eso no es un código de Bruce Run (empieza por BRUCE1-)."]],
+  ["The code is cut short. Copy all of it.", ["存档码不完整，请全部复制。", "コードが途中で切れてる。全部コピーして。", "코드가 잘렸어. 전부 복사해.", "El código está cortado. Cópialo entero."]],
+  ["The code is cut short or changed. Copy all of it.", ["存档码不完整或被改过，请全部复制。", "コードが切れているか変わってる。全部コピーして。", "코드가 잘렸거나 바뀌었어. 전부 복사해.", "El código está cortado o cambiado. Cópialo entero."]],
+  ["The code could not be read. Copy all of it.", ["读不出这个存档码，请全部复制。", "コードが読めなかった。全部コピーして。", "코드를 읽을 수 없어. 전부 복사해.", "No se pudo leer el código. Cópialo entero."]],
+  ["SAVE & MOVE", ["保存和转移", "保存と引っ越し", "저장 & 옮기기", "GUARDAR Y LLEVAR"]],
+  ["Your progress is saved in this browser by itself. To play on another computer, take a save code with you.", ["你的进度会自动保存在这个浏览器里。想在另一台电脑上玩，就带上存档码。", "進行状況はこのブラウザに自動で保存される。別のパソコンで遊ぶならセーブコードを持っていこう。", "진행은 이 브라우저에 알아서 저장돼. 다른 컴퓨터에서 하려면 저장 코드를 챙겨.", "Tu progreso se guarda solo en este navegador. Para jugar en otro ordenador, llévate un código."]],
+  ["This window can't keep progress (private browsing). Copy a save code before you close it.", ["这个窗口存不了进度（无痕模式）。关掉之前先复制存档码。", "このウィンドウは進行を残せない（プライベートブラウズ）。閉じる前にセーブコードをコピーして。", "이 창은 진행을 저장할 수 없어(시크릿 모드). 닫기 전에 저장 코드를 복사해.", "Esta ventana no guarda el progreso (navegación privada). Copia un código antes de cerrarla."]],
+  ["This window can't keep your progress (private browsing, or the browser's storage is off). Play in a normal window to keep your coins and unlocks.", ["这个窗口存不了进度（无痕模式，或浏览器存储被关闭）。用普通窗口玩，才能保住金币和解锁。", "このウィンドウは進行を残せない（プライベートブラウズか、ブラウザの保存がオフ）。コインと解放を残すなら普通のウィンドウで。", "이 창은 진행을 저장할 수 없어(시크릿 모드거나 저장소가 꺼짐). 코인과 해금을 지키려면 일반 창에서 해.", "Esta ventana no guarda tu progreso (navegación privada o almacenamiento desactivado). Juega en una ventana normal para conservar monedas y desbloqueos."]],
+  ["Here", ["这里", "この端末", "여기", "Aquí"]],
+  ["best", ["最高", "ベスト", "최고", "récord"]],
+  ["runs", ["次奔跑", "回のラン", "번 달리기", "carreras"]],
+  ["cities", ["座城市", "都市", "개 도시", "ciudades"]],
+  ["COPY SAVE CODE", ["复制存档码", "セーブコードをコピー", "저장 코드 복사", "COPIAR CÓDIGO"]],
+  ["DOWNLOAD SAVE FILE", ["下载存档文件", "セーブファイルを保存", "저장 파일 다운로드", "DESCARGAR ARCHIVO"]],
+  ["LOAD A SAVE", ["读取存档", "セーブを読み込む", "저장 불러오기", "CARGAR PARTIDA"]],
+  ["Paste a code (BRUCE1-…)", ["粘贴存档码（BRUCE1-…）", "コードを貼り付け（BRUCE1-…）", "코드 붙여넣기 (BRUCE1-…)", "Pega un código (BRUCE1-…)"]],
+  ["LOAD CODE", ["读取存档码", "コードを読み込む", "코드 불러오기", "CARGAR CÓDIGO"]],
+  ["OPEN FILE", ["打开文件", "ファイルを開く", "파일 열기", "ABRIR ARCHIVO"]],
+  ["Replace this computer's progress?", ["替换这台电脑上的进度？", "このパソコンの進行状況を置き換える？", "이 컴퓨터의 진행을 바꿀까?", "¿Reemplazar el progreso de este ordenador?"]],
+  ["saved", ["保存于", "保存", "저장", "guardado"]],
+  ["Not in the code (too big)", ["没放进存档码（太大）", "コードに入らなかった（大きすぎ）", "코드에 안 들어감 (너무 큼)", "No cabe en el código (demasiado grande)"]],
+  ["What this computer has now is replaced, not added to.", ["这台电脑现在的进度会被替换，不是合并。", "今のこのパソコンの進行は足されずに置き換わる。", "지금 이 컴퓨터의 진행은 더해지지 않고 바뀌어.", "Lo que hay ahora en este ordenador se reemplaza, no se suma."]],
+  ["CANCEL", ["取消", "キャンセル", "취소", "CANCELAR"]],
+  ["REPLACE", ["替换", "置き換える", "바꾸기", "REEMPLAZAR"]],
+  ["Copied", ["已复制", "コピーした", "복사됨", "Copiado"]],
+  ["Your browser blocked copying: the code is in the box below, copy it from there", ["浏览器不让复制：存档码在下面的框里，从那里复制", "ブラウザがコピーを止めた：コードは下の欄にあるので、そこからコピーして", "브라우저가 복사를 막았어: 코드는 아래 칸에 있으니 거기서 복사해", "Tu navegador bloqueó la copia: el código está en la caja de abajo, cópialo de ahí"]],
+  ["characters", ["个字符", "文字", "자", "caracteres"]],
+  ["left out (too big)", ["未包含（太大）", "入らなかったもの（大きすぎ）", "빠진 것 (너무 큼)", "fuera (demasiado grande)"]],
+  ["Paste it in OPTIONS → SAVE & MOVE on the other computer.", ["在另一台电脑上粘贴到 选项 → 保存和转移。", "別のパソコンで オプション → 保存と引っ越し に貼り付けて。", "다른 컴퓨터에서 옵션 → 저장 & 옮기기에 붙여넣어.", "Pégalo en OPCIONES → GUARDAR Y LLEVAR en el otro ordenador."]],
+  ["This window can't keep progress (private browsing): open the game in a normal window to load a save.", ["这个窗口存不了进度（无痕模式）：在普通窗口打开游戏再读取存档。", "このウィンドウは進行を残せない（プライベートブラウズ）：普通のウィンドウで開いてから読み込んで。", "이 창은 진행을 저장할 수 없어(시크릿 모드): 일반 창에서 열고 불러와.", "Esta ventana no guarda el progreso (navegación privada): abre el juego en una ventana normal para cargar."]],
+];
+{ const t = Loc.table; for (const [k, v] of $WEB_LOC) if (!t.has(k)) t.set(k, v); }
 // Weekly.swift (SwiftUI views, lines 41-77, 80-95, 118-129) → JS (Bruce Run web port)
 
 /// THIS WEEK, as a card: on the TODAY page.
@@ -40779,6 +41309,7 @@ Object.assign(Sound.prototype, {
 // through UIImage.$onChange and the 3D textures refresh when they do.
 const $Boot = {
   el: id => document.getElementById(id),
+  t: s => { try { return window.BR_START ? window.BR_START.t(s) : s; } catch { return s; } },      // Round 9B: the start screen's own small table (index.html)
   started: false,
   fail(msg, err) {
     const sub = $Boot.el('start-sub'), note = $Boot.el('start-note');
@@ -40807,23 +41338,23 @@ const $Boot = {
   async run() {
     if ($Boot.started) return; $Boot.started = true;
     const probe = document.createElement('canvas');
-    if (!probe.getContext('webgl2')) { $Boot.fail("This browser can't show the 3D game (WebGL 2 is turned off or not supported)."); return; }
+    if (!probe.getContext('webgl2')) { $Boot.fail($Boot.t("This browser can't show the 3D game (WebGL 2 is turned off or not supported).")); return; }
     try {
-      $Boot.el('start-sub').textContent = 'Loading…';
+      $Boot.el('start-sub').textContent = $Boot.t('Loading…');
       await Assets.load();
       await CGFonts.ready;
       const r = await Assets.preloadGroup('boot', (done, total) => $Boot.progress(done, total));
       if (r && r.failed && r.failed.length) console.warn('boot preload: missing', r.failed);
-    } catch (e) { $Boot.fail('Could not load the game files. Check the connection, then reload the page.', e); return; }
+    } catch (e) { $Boot.fail($Boot.t('Could not load the game files. Check the connection, then reload the page.'), e); return; }
     $Boot.progress(1, 1);
-    $Boot.el('start-sub').textContent = 'Ready';
+    $Boot.el('start-sub').textContent = $Boot.t('Ready');
     const play = $Boot.el('start-play'); play.disabled = false; play.focus();
     if (UserDefaults.standard.bool({forKey: 'autostart'}) || UserDefaults.standard.bool({forKey: 'autopilot'})) {}   // tests: no gesture needed
     else await $Boot.waitForGesture();
     try { WebAudio.unlock(); } catch (e) { console.warn('audio unlock', e); }
     const start = $Boot.el('start'); start.classList.add('gone'); setTimeout(() => start.remove(), 600);
     try { $Boot.app = new BruceRunApp(); SwiftUIKit.launch($Boot.app, $Boot.el('app')); }
-    catch (e) { $Boot.fail('The game could not start.', e); start.classList.remove('gone'); throw e; }
+    catch (e) { $Boot.fail($Boot.t('The game could not start.'), e); start.classList.remove('gone'); throw e; }
     window.BRUCE_READY = true;
     try { $Save.boot(); } catch (e) { console.warn('save boot', e); }      // Round 7A: keep storage for good; a note when this window cannot keep it
   },
