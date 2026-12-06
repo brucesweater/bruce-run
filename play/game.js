@@ -2985,11 +2985,15 @@ class CGContext {
     return new CGImage(c, c.width, c.height);
   }
   /** Undoes saves left open (the renderer calls this when the closure returns). */
-  $finish() { while (this.$stack.length) this.restoreGState(); }
+  $finish() { while (this.$stack.length) this.restoreGState(); while (this.$layers?.length) this.$endLayer(); }
 
   // State
   saveGState() { const s = this.$st; this.$stack.push({ ...s, xf: this.$g.getTransform() }); this.$g.save(); }
-  restoreGState() { const s = this.$stack.pop(); if (!s) return; delete s.xf; this.$st = s; this.$g.restore(); }
+  restoreGState() {
+    const s = this.$stack.pop(); if (!s) return; delete s.xf; this.$st = s;
+    while (this.$layers?.length && this.$layers[this.$layers.length - 1].depth > this.$stack.length) this.$endLayer();   // (a mask clip's level ends: $maskLayer)
+    this.$g.restore();
+  }
   setFillColor(c, o) { c = $cgColorArg(c, o); this.$st.fill = c; this.$g.fillStyle = c ? c.css : 'rgba(0,0,0,0)'; }
   setStrokeColor(c, o) { c = $cgColorArg(c, o); this.$st.stroke = c; this.$g.strokeStyle = c ? c.css : 'rgba(0,0,0,0)'; }
   setFillColorSpace() {} setStrokeColorSpace() {} setFlatness() {} setShouldAntialias() {} setAllowsAntialiasing() {} setShouldSmoothFonts() {} setAllowsFontSmoothing() {}
@@ -3059,13 +3063,40 @@ class CGContext {
   clip(o) {
     if (o?.to) {
       const p = new Path2D(); for (const r of Array.isArray(o.to) ? o.to : [o.to]) p.rect(r.minX, r.minY, r.width, r.height);
+      if (o.mask && !Array.isArray(o.to) && this.$maskLayer(o.mask, o.to)) return;
       if (o.mask && DEBUG) console.warn('CGContext.clip(to:mask:): the mask is taken as its rectangle');
       this.$g.clip(p); return;
     }
     this.$g.clip(o?.using === 'evenOdd' ? 'evenodd' : 'nonzero'); this.$consume();
   }
+  /** clip(to: rect, mask: image) (round 10): CG takes a grey mask's samples as alpha over the rectangle (an image mask's inverted), so
+   *  edges can fade; a canvas clip is all or nothing. So drawing goes to a layer the size of the canvas until the restoreGState that
+   *  ends the level the mask was set in; that keeps only the masked part of the layer (destination-in with the mask turned into alpha,
+   *  placed as draw(_:in:) places a picture) and lays it over the canvas. false (a plain rectangle clip) for a context that keeps a
+   *  data array or a mask whose pixels are not there. */
+  $maskLayer(mask, r) {
+    if (mask instanceof UIImage) mask = mask.cgImage;
+    if (this.$data || !mask?.$el || !(mask.width > 0 && mask.height > 0) || r.width === 0 || r.height === 0) return false;
+    const src = mask.$canvas().getContext('2d', { willReadFrequently: true }).getImageData(0, 0, mask.width, mask.height), d = src.data;
+    const alpha = $cgCanvas(mask.width, mask.height), ag = alpha.getContext('2d'), out = ag.createImageData(mask.width, mask.height), q = out.data;
+    for (let i = 0; i < d.length; i += 4) { const v = Math.round((0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) * d[i + 3] / 255); q[i + 3] = mask.isMask ? 255 - v : v; }
+    ag.putImageData(out, 0, 0);
+    const main = this.$g, off = $cgCanvas(this.$c.width, this.$c.height).getContext('2d'), xf = main.getTransform();
+    (this.$layers ??= []).push({ main, alpha, r: r.copy?.() ?? r, xf, depth: this.$stack.length });
+    this.$g = off; this.$apply({ ...this.$st }); off.setTransform(xf); off.imageSmoothingEnabled = main.imageSmoothingEnabled; off.imageSmoothingQuality = main.imageSmoothingQuality;
+    return true;
+  }
+  $endLayer() {
+    const L = this.$layers.pop(), off = this.$g, r = L.r;
+    off.save(); off.setTransform(L.xf); off.translate(0, r.minY + r.maxY); off.scale(1, -1);
+    off.globalCompositeOperation = 'destination-in'; off.globalAlpha = 1; off.shadowColor = 'rgba(0,0,0,0)'; off.imageSmoothingEnabled = true; off.imageSmoothingQuality = 'high';
+    off.drawImage(L.alpha, r.minX, r.minY, r.width, r.height); off.restore();
+    const g = this.$g = L.main;
+    g.save(); g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1; g.globalCompositeOperation = 'source-over'; g.shadowColor = 'rgba(0,0,0,0)'; g.drawImage(off.canvas, 0, 0); g.restore();
+  }
   /** Clipping removed; the rest of the state kept. */
   resetClip() {
+    while (this.$layers?.length) this.$endLayer();
     const g = this.$g, xf = g.getTransform(), cur = { ...this.$st }, levels = this.$stack;
     for (let i = 0; i < levels.length; i++) g.restore();
     g.restore(); g.save();         // (the constructor keeps one save underneath everything)
@@ -5447,6 +5478,15 @@ const $SCNAsync = {
   // after the frames (texQ, about 6 ms or one picture a frame) instead of five 1024 px uploads in one frame (280 ms).
   vAt: new WeakMap(), vN: new WeakMap(), heldV: 0, often: [], texOK: new WeakSet(), texN: new WeakMap(), texQ: [], texSeen: new WeakSet(), now: 0,
   TEXKEYS: ['map', 'emissiveMap', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'alphaMap', 'bumpMap', 'specularMap', 'lightMap'],
+  /** Round 10A: a version change is held up to 6 times in a 3 s burst (a door restyles a material over several frames: the
+   *  250 ms rule compiled the second change inside the frame), then at most once per 250 ms. */
+  mayHold(m, now) {
+    let a = this.vAt.get(m);
+    if (!a) { a = [now, 0, -1e9]; this.vAt.set(m, a); }
+    if (now - a[0] > 3000) { a[0] = now; a[1] = 0; }
+    if (a[1] < 6 || now - a[2] > 250) { a[1]++; a[2] = now; return true; }
+    return false;
+  },
   needsTex(m) {
     let need = false;
     for (let k = 0; k < this.TEXKEYS.length; k++) {
@@ -5464,7 +5504,7 @@ const $SCNAsync = {
       if (this.pending.has(m)) { this.held++; continue; }
       const p = this.props.get(m);
       if (p.currentProgram === undefined) { this.pending.add(m); this.objs.push(it.object); this.held++; continue; }
-      if (p.__version !== undefined && m.version !== p.__version && now - (this.vAt.get(m) ?? -1e9) > 250) { this.vAt.set(m, now); this.heldV++; if (DEBUG) { const c = (this.vN.get(m) ?? 0) + 1; this.vN.set(m, c); if (c === 20) { console.warn('BR async: material changes version often', m.name); this.often.push(m.name || m.type); } } this.pending.add(m); this.objs.push(it.object); this.held++; continue; }
+      if (p.__version !== undefined && m.version !== p.__version && this.mayHold(m, now)) { this.heldV++; if (DEBUG) { const c = (this.vN.get(m) ?? 0) + 1; this.vN.set(m, c); if (c === 20) { console.warn('BR async: material changes version often', m.name); this.often.push(m.name || m.type); } } this.pending.add(m); this.objs.push(it.object); this.held++; continue; }
       if (!this.texOK.has(m)) { if (this.needsTex(m) && (this.texN.set(m, (this.texN.get(m) ?? 0) + 1), this.texN.get(m) < 90)) { this.held++; continue; } this.texOK.add(m); }   // (90 frames at most: never hidden for good)
       list[j++] = it;
     }
@@ -5923,7 +5963,8 @@ class SCNView extends UIView {
         if (x.$obj === null) { $scnRealize(x, null, 1); x.$prepAt = performance.now(); $SCNPrepared.add(x); }
         if (!x.$obj.parent) { group.add(x.$obj); added.push(x.$obj); }
       } else if (x instanceof SCNGeometry) { const m = new THREE.Mesh(x.$three(), $scnThreeMat(x.$matsForDraw()[0], 1, !!x.$three().attributes.color)); group.add(m); }
-      else if (x && typeof x.$three === 'function') { const m = new THREE.Mesh($SCNPrepGeo.g ??= new THREE.PlaneGeometry(0.01, 0.01), x.$three(1)); group.add(m); }
+      else if (x && typeof x.$three === 'function') { const m = new THREE.Mesh($SCNPrepGeo.g ??= new THREE.PlaneGeometry(0.01, 0.01), x.$three(1)); group.add(m);
+        if (x.$owners?.size === 0 && typeof $SCNMat !== 'undefined') { x.$orphanAt = performance.now() + 50000; $SCNMat.orphans.add(x); } }      // (round 10A: a material prepared and never put on a mesh - a warmed city's pictures - lets go of its GPU copies after a minute; they were kept for good)
     }
     const finish = ok => { for (const a of added) if (a.parent === group) group.remove(a); if (done) { try { done(ok); } catch (e) { console.error(e); } } };
     const r = this.$ensureRenderer();
@@ -7456,7 +7497,8 @@ const SCNPost = {
   A: null, B: null, bloom: null, final: null, size: new THREE.Vector2(), css: '', lastT: 0,
   render(view) {
     const r = view.$renderer, s3 = view.$scene3, cam3 = view.$camera3; if (!r || !s3 || !cam3) return false;
-    const Q = SCNPost.$quality, cam = view.pointOfView?.camera ?? null, tq = view.technique, tmat = tq && typeof tq.$material === 'function' ? tq.$material() : null;
+    const Q = SCNPost.$quality, cam = view.pointOfView?.camera ?? null, tq = view.technique;
+    let tmat = tq && typeof tq.$material === 'function' ? tq.$material() : null;
     const hdr = !!cam?.wantsHDR;
     const sat = cam ? +(cam.saturation ?? 1) : 1, contrast = cam ? +(cam.contrast ?? 0) : 0, exposure = hdr ? +(cam.exposureOffset ?? 0) : 0;
     const vig = cam ? +(cam.vignettingIntensity ?? 0) : 0, vigPow = cam ? +(cam.vignettingPower ?? 1) : 1;
@@ -7473,6 +7515,7 @@ const SCNPost = {
     const w = Math.max(1, SCNPost.size.x | 0), h = Math.max(1, SCNPost.size.y | 0);
     const samples = view.antialiasingMode === 'none' ? 0 : Q >= 2 ? 4 : 2;
     SCNPost.$targets(w, h, samples, !!tmat);
+    if (tmat && !SCNPost.$techReady(r, tmat)) tmat = null;      // (round 10A: its program compiles off the frame; the city is shown unfiltered until it is ready, 1-5 frames)
     // 1. the scene
     r.setRenderTarget(SCNPost.A); r.render(s3, cam3);
     let src = SCNPost.A;
@@ -7507,6 +7550,25 @@ const SCNPost = {
     }
     $SCNQuad.draw(r, F, null);
     return true;
+  },
+  /** Round 10A: a technique's quad program first used at the door (Comic, Thermal) linked inside the frame (1.1 s at throttle 4).
+   *  Now compiled with KHR_parallel_shader_compile; false until it is ready. */
+  $techMesh: null, $techPending: new WeakSet(), $techOK: new WeakSet(),
+  $techReady(r, m) {
+    if (SCNPost.$techOK.has(m)) return true;
+    const p = r.properties.get(m).currentProgram;
+    if (p && p.isReady()) { SCNPost.$techOK.add(m); return true; }
+    if (SCNPost.$techPending.has(m)) return false;
+    if (!r.extensions.get('KHR_parallel_shader_compile') || typeof $scnCompileAsync !== 'function') { SCNPost.$techOK.add(m); return true; }
+    SCNPost.$techPending.add(m);
+    const mesh = SCNPost.$techMesh ??= new THREE.Mesh(new THREE.PlaneGeometry(2, 2), m); mesh.material = m; mesh.frustumCulled = false;
+    const cam = $SCNQuad.cam ?? new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    const was = r.getRenderTarget(); r.setRenderTarget(SCNPost.B);
+    let pr = null; try { pr = $scnCompileAsync(r, mesh, cam); } catch (e) { $scnLogOnce(e); }
+    r.setRenderTarget(was);
+    const done = () => { SCNPost.$techPending.delete(m); SCNPost.$techOK.add(m); };
+    if (pr) pr.then(done, done); else done();
+    return false;
   },
   $targets(w, h, samples, needDepth) {
     let A = SCNPost.A;
@@ -7562,9 +7624,12 @@ const SCNBackground = {
     }
     // lighting environment
     const env = scene.$env ?? null, ec = env?.contents ?? null;
-    if (ec == null) { s3.environment = null; return; }
-    const tex = SCNBackground.$env(r, ec);
+    // Round 10A: never no environment: a city without one (or whose .hdr has not arrived yet) gets a black one, which adds nothing
+    // to the light, so every lit shader keeps one key: switching between a city with and one without recompiled every standard
+    // material at the door (8 programs, 0.7-1.1 s at throttle 4).
+    const tex = (ec == null ? null : SCNBackground.$env(r, ec)) ?? SCNBackground.$black(r);
     s3.environment = tex;
+    if (ec == null) { s3.environmentIntensity = 1; return; }
     if (tex) {
       s3.environmentIntensity = env.intensity ?? 1;
       // SceneKit lays a latitude-longitude picture round the scene half a turn from three.js (measured with SCNRenderer: the sun of
@@ -7572,6 +7637,18 @@ const SCNBackground = {
       const x = env.$xf; s3.environmentRotation.set(0, Math.PI + (x ? Math.atan2(x.elements[8], x.elements[0]) : 0), 0);
     }
   },
+  /** A black environment at the one cube size (see $env): the stand-in for none. */
+  black: null,
+  $black(r) {
+    if (SCNBackground.black && SCNBackground.pmremFor === r) return SCNBackground.black;
+    SCNBackground.$env(r, null);      // (makes the generator at the shared size)
+    const src = new THREE.DataTexture(new Uint8Array(4 * 4 * 2), 4, 2, THREE.RGBAFormat);
+    src.mapping = THREE.EquirectangularReflectionMapping; src.needsUpdate = true;
+    const rt = SCNBackground.pmrem.fromEquirectangular(src); src.dispose();
+    SCNBackground.black = rt.texture; SCNBackground.blackRT = rt;
+    return rt.texture;
+  },
+  blackRT: null,
   /** The PMREM texture of an environment (an .hdr URL/path, or a picture), made once per source (the last four kept). */
   $env(r, c) {
     if (SCNBackground.pmremFor !== r) { SCNBackground.pmrem?.dispose(); SCNBackground.pmrem = new THREE.PMREMGenerator(r); SCNBackground.pmremFor = r;
@@ -8126,6 +8203,12 @@ function $swInstallCSS() {
   .sw-spread { width: auto !important; max-width: none !important; align-self: stretch !important; justify-self: stretch !important;
     margin-left: calc(50% - 50vw + env(safe-area-inset-left, 0px)) !important; margin-right: calc(50% - 50vw + env(safe-area-inset-right, 0px)) !important; }
 }
+@media (min-width: 900px) and (orientation: landscape) {
+  .sw-page { width: auto !important; max-width: none !important; align-self: stretch !important; justify-self: stretch !important;
+    margin-left: calc(50% - 50vw + env(safe-area-inset-left, 0px)) !important; margin-right: calc(50% - 50vw + env(safe-area-inset-right, 0px)) !important; }
+  .sw-page .sw-pw { max-width: min(var(--sw-pw, 620px), calc(100vw - 48px)) !important; width: 100% !important; margin-left: auto !important; margin-right: auto !important; }
+  .sw-page-grid .sw-vgrid { grid-template-columns: var(--sw-wcols) !important; }
+}
 @media (hover: hover) and (pointer: fine) {
   .sw-root [role=button]:not([aria-disabled=true]) { transition: filter 0.12s ease; }
   .sw-root [role=button]:not([aria-disabled=true]):hover { filter: brightness(1.15) drop-shadow(0 0 6px rgba(255, 170, 80, 0.35)); }
@@ -8195,7 +8278,7 @@ const $SW_MODS = ['font', 'foregroundStyle', 'foregroundColor', 'tint', 'accentC
   'colorMultiply', 'scaleEffect', 'rotationEffect', 'rotation3DEffect', 'blendMode', 'zIndex', 'hidden', 'contentShape', 'compositingGroup', 'drawingGroup', 'clipped', 'clipShape',
   'cornerRadius', 'mask', 'border', 'ignoresSafeArea', 'edgesIgnoringSafeArea', 'fixedSize', 'layoutPriority', 'aspectRatio', 'scaledToFill', 'scaledToFit', 'onTapGesture',
   'onLongPressGesture', 'gesture', 'simultaneousGesture', 'highPriorityGesture', 'tag', 'id', 'transition', 'animation', 'onAppear', 'onDisappear', 'onChange', 'task', 'onReceive',
-  'onOpenURL', 'alert', 'sheet', 'fullScreenCover', 'modifier', 'symbolEffect', 'refreshable', 'contextMenu', 'swipeActions', 'searchable', 'navigationTitle', 'toolbar', 'webSpread'];
+  'onOpenURL', 'alert', 'sheet', 'fullScreenCover', 'modifier', 'symbolEffect', 'refreshable', 'contextMenu', 'swipeActions', 'searchable', 'navigationTitle', 'toolbar', 'webSpread', 'webPage', 'webPageWidth', 'webClass'];
 for (const k of $SW_MODS) Object.defineProperty(View.prototype, k, { configurable: true, writable: true, value: function (...a) { return new $Mod(this, k, a); } });
 
 // MARK: Context (environment passed down the render; derived contexts are cached so props stay ===)
@@ -9231,6 +9314,27 @@ const $SW_APPLY = {
     d.a = Object.assign(d.a ?? {}, { class: ((d.a?.class ?? '') + ' sw-spread').trim() });
     return d;
   },
+  /** Web-only: a full page. In a landscape window >= 900 px wide it spans the window, its `.webPageWidth()` content may be `width` wide
+   *  (default 960, never closer than 24 px to the window's sides), and with `grid` its flexible LazyVGrids show twice the columns. */
+  webPage(d, a) {
+    const o = checkKeys(a[0] ?? {}, ['width', 'grid'], 'webPage');
+    if (d.comp) d = $swWrap(d);
+    d.a = Object.assign(d.a ?? {}, { class: ((d.a?.class ?? '') + ' sw-page' + (o.grid ? ' sw-page-grid' : '')).trim() });
+    d.s['--sw-pw'] = (o.width ?? 960) + 'px';
+    return d;
+  },
+  /** Web-only: the box whose maxWidth caps a page's content (widened inside a `.webPage()` on a laptop). */
+  webPageWidth(d) {
+    if (d.comp) d = $swWrap(d);
+    d.a = Object.assign(d.a ?? {}, { class: ((d.a?.class ?? '') + ' sw-pw').trim() });
+    return d;
+  },
+  /** Web-only: a CSS class on the view's outermost element (rules in src/web/style.css). */
+  webClass(d, a) {
+    if (d.comp) d = $swWrap(d);
+    d.a = Object.assign(d.a ?? {}, { class: ((d.a?.class ?? '') + ' ' + a[0]).trim() });
+    return d;
+  },
   fixedSize(d, a) {
     const o = a[0], hz = !o || o.horizontal, vt = !o || o.vertical;
     if (d.comp) d = $swWrap(d);
@@ -9488,6 +9592,11 @@ function $swLabelLen(v) {
   if (v instanceof $Stack) { let n = 0; for (const c of $swKidsOf(v)) { n += $swLabelLen(c.v); if (n > 40) break; } return n; }
   return 41;
 }
+/** Does a button label (one Text under modifiers) carry minimumScaleFactor < 1? */
+function $swLabelShrinks(v) {
+  for (let i = 0; i < 30 && v instanceof $Mod; i++) { if (v.k === 'minimumScaleFactor' && v.a[0] < 1) return true; v = v.inner; }
+  return false;
+}
 class $Btn extends Component {
   constructor(p) { super(p); this.state = { p: false }; this.$down = this.$down.bind(this); this.$move = this.$move.bind(this); this.$up = this.$up.bind(this); this.$cancel = this.$cancel.bind(this); this.$key = this.$key.bind(this); this.$click = this.$click.bind(this); }
   $down(e) { if (e.button > 0 || this.$dis) return; this.$id = e.pointerId; this.$rect = e.currentTarget.getBoundingClientRect(); try { e.currentTarget.setPointerCapture(e.pointerId); } catch {} this.setState({ p: true }); }
@@ -9514,7 +9623,8 @@ class $Btn extends Component {
     Object.assign(d.s, { cursor: ctx.dis ? 'default' : 'pointer', pointerEvents: ctx.hit === false || ctx.dis ? 'none' : 'auto', touchAction: 'manipulation', outline: 'none' });
     // a button with a short caption ("SET", "TRY AGAIN") keeps its ideal width in a row: SwiftUI's HStack sizes its least flexible children first,
     // so the long wrapping text beside it gives way (CSS flex shrinks every item in proportion to its width)
-    if (axis === 'h' && d.s.minWidth == null) { const n = $swLabelLen(btn.$label); if (n > 0 && n <= 14) d.s.minWidth = 'max-content'; }
+    // (not when the caption may shrink to fit (minimumScaleFactor): "タップでスタート" beside SAME RUN on a 375 px phone stuck out of the row)
+    if (axis === 'h' && d.s.minWidth == null && !(lctx.msf < 1) && !$swLabelShrinks(btn.$label)) { const n = $swLabelLen(btn.$label); if (n > 0 && n <= 14) d.s.minWidth = 'max-content'; }
     return $fin(d, axis, null);
   }
 }
@@ -9581,7 +9691,11 @@ class LazyVGrid extends View {
     const colGap = cols.length ? (cols[0].spacing ?? 8) : 8;
     const [ax] = $swUnit(this.o.alignment ?? 'center');
     const s = { display: 'grid', gridTemplateColumns: tpl || 'minmax(0, 1fr)', columnGap: colGap + 'px', rowGap: (this.o.spacing ?? 8) + 'px', justifyItems: ax <= 0 ? 'start' : ax >= 1 ? 'end' : 'center', alignItems: 'center', pointerEvents: 'none' };
-    return $swD('div', s, kids.map(c => $r(c.v, ctx, kp + c.k, 'g', c.k)), $SW_H);
+    const flex = cols.length >= 2 && cols.every(c => c.size.k === 'flexible' && c.size.max === Infinity);      // (web: twice the columns inside a .webPage({grid: true}) on a laptop)
+    if (flex) s['--sw-wcols'] = `repeat(${cols.length * 2}, minmax(0, 1fr))`;
+    const d = $swD('div', s, kids.map(c => $r(c.v, ctx, kp + c.k, 'g', c.k)), $SW_H);
+    if (flex) d.a = Object.assign(d.a ?? {}, { class: 'sw-vgrid' });
+    return d;
   }
 }
 class LazyHGrid extends LazyVGrid {}
@@ -35169,7 +35283,7 @@ class AchievementsView extends View {
             new LazyVStack({spacing: 10}, () => [
               new ForEach(this.sorted(list).enumerated(), {id: e => e[1].id}, ([i, a]) => this.row(a).enter(this.shown, min(i, 8))),
             ])
-            .padding('horizontal', 16).padding('bottom', 40).id(this.tick)
+            .webClass('br-cols2').padding('horizontal', 16).padding('bottom', 40).id(this.tick)      // (web: two columns on a laptop)
           ),
         ];
       }).phoneWidth(),
@@ -35285,12 +35399,12 @@ class RootView extends View {
             .ignoresSafeArea().allowsHitTesting(false).transition(AnyTransition.opacity)
           : null,
         state.phase === Phase.menu && !state.closeUp && !state.talk && !state.settings && !state.gallery && !state.achievements && !state.daily && !state.leaderboard && !state.miniGames ? new MenuView({game: game, state: state}).transition(AnyTransition.move({edge: 'bottom'}).combined({with: AnyTransition.opacity})) : null,
-        state.phase === Phase.menu && state.settings ? new SettingsView({game: game, state: state}).transition(AnyTransition.opacity) : null,
-        state.phase === Phase.menu && state.gallery ? new GalleryPage({game: game, state: state}).transition(AnyTransition.opacity) : null,
-        state.phase === Phase.menu && state.achievements ? new AchievementsView({game: game, state: state}).transition(AnyTransition.opacity) : null,
-        state.phase === Phase.menu && state.daily ? new DailyView({game: game, state: state}).transition(AnyTransition.opacity) : null,
-        state.phase === Phase.menu && state.leaderboard ? new LeaderboardView({game: game, state: state}).transition(AnyTransition.opacity) : null,
-        state.phase === Phase.menu && state.miniGames ? new MiniGamesPage({game: game, state: state}).transition(AnyTransition.opacity) : null,      // the three small games
+        state.phase === Phase.menu && state.settings ? new SettingsView({game: game, state: state}).webPage({grid: true}).transition(AnyTransition.opacity) : null,
+        state.phase === Phase.menu && state.gallery ? new GalleryPage({game: game, state: state}).webPage({grid: true}).transition(AnyTransition.opacity) : null,
+        state.phase === Phase.menu && state.achievements ? new AchievementsView({game: game, state: state}).webPage({width: 960}).transition(AnyTransition.opacity) : null,
+        state.phase === Phase.menu && state.daily ? new DailyView({game: game, state: state}).webPage({width: 720}).transition(AnyTransition.opacity) : null,
+        state.phase === Phase.menu && state.leaderboard ? new LeaderboardView({game: game, state: state}).webPage({width: 720}).transition(AnyTransition.opacity) : null,
+        state.phase === Phase.menu && state.miniGames ? new MiniGamesPage({game: game, state: state}).webPage({width: 720}).transition(AnyTransition.opacity) : null,      // the three small games
         state.phase === Phase.menu && state.onboarding ? new OnboardingView({game: game, state: state}).transition(AnyTransition.opacity).zIndex(5) : null,
         state.phase === Phase.menu && state.namePrompt && !state.onboarding ? new NamePrompt({game: game}).transition(AnyTransition.opacity).zIndex(6) : null,      // his name, for the world leaderboard
         state.phase === Phase.menu && state.welcome && !state.namePrompt && !state.onboarding ? new WelcomePopup({game: game, state: state}).transition(AnyTransition.opacity).zIndex(6) : null,      // the welcome week's gift
@@ -35606,6 +35720,7 @@ class LogoView extends View {
     ])
     .frame({maxWidth: Infinity, maxHeight: Infinity, alignment: 'top'}).padding('top', 18)
     .allowsHitTesting(false)
+    .webClass('br-logo')      // (web: in a short laptop window it moves to the open side, src/web/style.css)
     .onAppear(() => {
       for (let i = 0; i < 5; i++) { withAnimation(Animation.spring({response: 0.3, dampingFraction: 0.55}).delay(i * 0.06), () => { this.letters = i + 1; }); }
       withAnimation(Animation.spring({response: 0.3, dampingFraction: 0.58}).delay(0.28), () => { this.landed = true; });
@@ -35707,7 +35822,7 @@ class MenuView extends View {
       .transition(AnyTransition.scale.combined({with: AnyTransition.opacity})) : null,
       new HStack({spacing: 8}, () => [
         new Button({label: () =>
-          new Text(T("TAP TO RUN")).font(display(30)).foregroundStyle(ink).lineLimit(1).minimumScaleFactor(0.6).padding('horizontal', 16)
+          new Text(T("TAP TO RUN")).font(display(30)).foregroundStyle(ink).lineLimit(1).minimumScaleFactor(0.4).padding('horizontal', 16)
             .frame({maxWidth: Infinity}).frame({height: 62})
             .background(new LinearGradient({colors: [gold, accent], startPoint: 'top', endPoint: 'bottom'}), {in: new Capsule()})
             .overlay(new Capsule().stroke(Color.white.opacity(0.6), {lineWidth: 2}))
@@ -35735,6 +35850,7 @@ class MenuView extends View {
       this.dock(runs).padding('top', BoardArrow.shows({runs: runs}) ? 48 : 0),      // (room for the arrow over RANKS, clear of the run button)
     ])
     .padding('bottom', 12)
+    .webClass('br-menu')      // (web: a little smaller in a short laptop window, src/web/style.css)
     .overlay({alignment: 'top'}, () => new MenuCorners({game: this.game, state: this.state}))      // OPTIONS top left, THE MAKER and SPECIAL THANKS top right (Corners.swift)
     .overlay(() => this.state.practicePick ? new PracticePicker({game: this.game, state: this.state}).transition(AnyTransition.opacity) : null)      // GAMEPLAY-10 B2
     .onAppear(() => { withAnimation(Animation.easeInOut({duration: 0.8}).repeatForever({autoreverses: true}), () => { this.pulse = true; }); });
@@ -36456,15 +36572,16 @@ class OptionsPage extends View {
         new Image({systemName: "globe.americas.fill"}).font(Font.system({size: 22, weight: 'bold'})).foregroundStyle(gold).frame({width: 34}),
         new VStack({alignment: 'leading', spacing: 2}, () => [
           new Text(T("WORLD LEADERBOARD")).font(Font.system({size: 13, weight: 'black', design: 'rounded'})).tracking(2).foregroundStyle(Color.white),
-          new Text(T("Show my name and best runs to everyone (saved in iCloud). Turn off to delete them.")).font(Font.system({size: 11, weight: 'semibold', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.65)).fixedSize({horizontal: false, vertical: true}),
+          new Text(T("The world leaderboard is in the iPhone app for now.")).font(Font.system({size: 11, weight: 'semibold', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.65)).fixedSize({horizontal: false, vertical: true}),      // (web, Round 10B: no iCloud here; was the on/off switch for the board)
         ]),
         new Spacer({minLength: 0}),
-        this.toggle(this.onBoard),
+        new HStack({spacing: 4}, () => [new Image({systemName: "iphone"}), new Text(T("IPHONE APP"))]).font(Font.system({size: 11, weight: 'black', design: 'rounded'})).foregroundStyle(ink).lineLimit(1)
+          .padding('horizontal', 10).frame({height: 28}).background(gold, {in: new Capsule()}).fixedSize(),      // (web: the App Store link in place of the switch)
       ])
       .padding(14)
       .background(Color.white.opacity(0.06), {in: new RoundedRectangle({cornerRadius: 22})})
       .overlay(new RoundedRectangle({cornerRadius: 22}).stroke(Color.white.opacity(0.14), {lineWidth: 1}))
-    }, () => { if (this.onBoard) { this.confirmOff = true; } else { WorldBoard.rejoin(); this.onBoard = true; Sound.shared.play(SFX.tap); } })
+    }, () => { Sound.shared.play(SFX.tap); Environment.openURL(URL.make({string: $WEB_APP_URL})); })      // (web: the iPhone app, where the world board is)
     .buttonStyle(new Press()).padding('horizontal', 16)
     .alert(T("Delete your leaderboard entry?"), {isPresented: this.$confirmOff, message: () => new Text(T("Your name and best runs are taken off the world leaderboard and deleted from iCloud. You can join again any time."))}, () => [
       new Button(T("Delete"), {role: 'destructive'}, () => { this.onBoard = false; Task(async () => { const ok = await WorldBoard.deleteMe(); if (!ok) { this.offFailed = true; } }); }),
@@ -37666,11 +37783,8 @@ class LeaderboardView extends View {
 
   worldList(result, {mine}) {
     return [
-      Profile.name == null                                                   // no name: he is not on it yet
-        ? this.notice("person.crop.circle.badge.plus", T("Set your name to join the world leaderboard."), {button: T("SET NAME")}, () => { this.game.askName(); })
-        : WorldBoard.shared && WorldBoard.sendProblem === WorldBoard.Problem.noAccount && tryq(() => result?.get()) != null      // the board can be read, but his best could not be sent: no iCloud account
-          ? this.notice("icloud.slash", T("Sign in to iCloud (in the phone's Settings) to join the world leaderboard."), {button: T("TRY AGAIN")}, () => { Task(async () => { await this.load({force: true}); }); })
-          : null,
+      // (web, Round 10B: there is no iCloud here, so no world board to join: one row says where it is, with the iPhone app's link)
+      this.notice("iphone", T("The world leaderboard is in the iPhone app for now."), {button: T("IPHONE APP")}, () => { Sound.shared.play(SFX.tap); Environment.openURL(URL.make({string: $WEB_APP_URL})); }),
       (() => {
         if (result == null) {
           return new HStack({spacing: 10}, () => [new ProgressView().tint(Color.white), new Text(T("Loading the world…"))])
@@ -37680,9 +37794,7 @@ class LeaderboardView extends View {
           case 'failure': {
             const p = result._0;
             return [
-              this.notice(p === WorldBoard.Problem.noAccount ? "icloud.slash" : p === WorldBoard.Problem.offline ? "wifi.slash" : "hammer.fill",
-                T(p === WorldBoard.Problem.noAccount ? "Sign in to iCloud (in the phone's Settings) to join the world leaderboard." : p === WorldBoard.Problem.offline ? "Can't reach the world leaderboard right now." : "The world leaderboard isn't open yet."),
-                {button: T("TRY AGAIN")}, () => { this.found = new Map(); Task(async () => { await this.load({force: true}); }); }),
+              // (web: the row above already says the world board is in the iPhone app; no "sign in to iCloud" / "isn't open yet" / TRY AGAIN)
               !mine.isEmpty
                 ? [
                   new Text(T("YOUR RUNS ON THIS PHONE")).font(Font.system({size: 12, weight: 'black', design: 'rounded'})).tracking(2).foregroundStyle(Color.white.opacity(0.6)).padding('top', 10),
@@ -38352,7 +38464,7 @@ State(OutfitStrip, { hint: () => null });                               // a rea
 extend(View, class {
   /// A page on a wide screen (an iPad, a Mac): a phone's width down the middle rather than stretched edge to edge, which made the
   /// pages look like a computer's (2026-10-23).
-  phoneWidth() { return this.frame({maxWidth: 620}); }
+  phoneWidth() { return this.frame({maxWidth: 620}).webPageWidth(); }      // (web: wider inside a .webPage() on a laptop)
 });
 
 class PageHeader extends View {
@@ -40927,6 +41039,10 @@ const $WEB_LOC = [
   ["left out (too big)", ["未包含（太大）", "入らなかったもの（大きすぎ）", "빠진 것 (너무 큼)", "fuera (demasiado grande)"]],
   ["Paste it in OPTIONS → SAVE & MOVE on the other computer.", ["在另一台电脑上粘贴到 选项 → 保存和转移。", "別のパソコンで オプション → 保存と引っ越し に貼り付けて。", "다른 컴퓨터에서 옵션 → 저장 & 옮기기에 붙여넣어.", "Pégalo en OPCIONES → GUARDAR Y LLEVAR en el otro ordenador."]],
   ["This window can't keep progress (private browsing): open the game in a normal window to load a save.", ["这个窗口存不了进度（无痕模式）：在普通窗口打开游戏再读取存档。", "このウィンドウは進行を残せない（プライベートブラウズ）：普通のウィンドウで開いてから読み込んで。", "이 창은 진행을 저장할 수 없어(시크릿 모드): 일반 창에서 열고 불러와.", "Esta ventana no guarda el progreso (navegación privada): abre el juego en una ventana normal para cargar."]],
+  // Round 10B: the world leaderboard is not on the web (no iCloud): the ranks page, the OPTIONS row and the name prompt say where it is
+  ["The world leaderboard is in the iPhone app for now.", ["全球排行榜目前只在 iPhone 版里。", "世界ランキングは今のところ iPhone アプリだけです。", "세계 순위표는 지금은 iPhone 앱에만 있어요.", "Por ahora, la clasificación mundial está en la app de iPhone."]],
+  ["IPHONE APP", ["iPhone 版", "iPhone アプリ", "iPhone 앱", "APP DE IPHONE"]],
+  ["Your name and profile photo stay on this device. The world leaderboard is in the iPhone app for now.", ["你的名字和头像只保存在这台设备上。全球排行榜目前只在 iPhone 版里。", "名前とプロフィール写真はこの端末にだけ保存されます。世界ランキングは今のところ iPhone アプリだけです。", "이름과 프로필 사진은 이 기기에만 저장돼요. 세계 순위표는 지금은 iPhone 앱에만 있어요.", "Tu nombre y tu foto de perfil se quedan en este dispositivo. Por ahora, la clasificación mundial está en la app de iPhone."]],
 ];
 { const t = Loc.table; for (const [k, v] of $WEB_LOC) if (!t.has(k)) t.set(k, v); }
 // Weekly.swift (SwiftUI views, lines 41-77, 80-95, 118-129) → JS (Bruce Run web port)
@@ -41157,7 +41273,7 @@ class NamePrompt extends View {
       Color.black.opacity(0.72).ignoresSafeArea(),
       new VStack({spacing: 16}, () => [
         new Text(T("WHAT'S YOUR NAME?")).font(display(30)).foregroundStyle(Color.white).lineLimit(1).minimumScaleFactor(0.6),
-        new Text(T("Your name, profile photo and best runs will be shown to everyone on the world leaderboard (kept in iCloud). Turn it off any time in OPTIONS.")).font(Font.system({size: 14, weight: 'semibold', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.75)).multilineTextAlignment('center').fixedSize({horizontal: false, vertical: true}),
+        new Text(T("Your name and profile photo stay on this device. The world leaderboard is in the iPhone app for now.")).font(Font.system({size: 14, weight: 'semibold', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.75)).multilineTextAlignment('center').fixedSize({horizontal: false, vertical: true}),
         new ProfileBadge({image: this.photo, size: 92}),
         new TextField("", {text: this.$text, prompt: new Text(T("Your name")).foregroundStyle(Color.gray.opacity(0.7))}).focused(this.$typing).font(Font.system({size: 22, weight: 'heavy', design: 'rounded'})).multilineTextAlignment('center')
           .foregroundStyle(ink).padding('vertical', 12).background(Color.white, {in: new RoundedRectangle({cornerRadius: 14})}).submitLabel('done')
