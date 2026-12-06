@@ -8241,6 +8241,8 @@ const SwiftUIKit = {
   quality: 1,
   /** The phone-width column the UI is laid out in (set by mount). */
   root: null,
+  /** Web (Round 13B): the laptop UI scale (CSS zoom on the kit's columns, 1 on phones) and whether the window counts as a laptop. */
+  zoom: 1, laptop: false,
   scenePhase: 'active',
   $layers: null, $pass: 0, $openURL: new Set(),
   /** Renders a view into a phone-width column inside `el` (default document.body). */
@@ -8248,7 +8250,7 @@ const SwiftUIKit = {
     $swInstallCSS();
     const root = document.createElement('div');
     root.className = 'sw-root sw-main';      // (sw-main: the safe-area padding and the landscape rules in $swInstallCSS)
-    Object.assign(root.style, { position: 'relative', width: 'min(100vw, 430px)', height: o.height ?? '100dvh', margin: '0 auto', display: 'flex', flexDirection: 'column',
+    Object.assign(root.style, { position: 'relative', width: 'min(calc(100vw / var(--sw-z, 1)), 430px)', height: o.height ?? 'calc(100dvh / var(--sw-z, 1))', margin: '0 auto', display: 'flex', flexDirection: 'column',
       alignItems: 'center', justifyContent: 'center', pointerEvents: 'none' });
     el.appendChild(root);
     const layers = document.createElement('div');
@@ -8267,8 +8269,28 @@ const SwiftUIKit = {
   flushNow() { if ($swRaf) { cancelAnimationFrame($swRaf); $swRaf = 0; } $swFrame(); },
 };
 let $swCSS = false;
+/** Web (Round 13B): a laptop (landscape window >= 900 px wide, mouse or trackpad) gets everything the kit draws scaled with the window:
+ *  zoom = clamp(min(W / 1180, H / 650), 1, 1.6), so the UI lays out in about 1180x650 of its own pixels or more at any laptop size
+ *  (1280x657 → 1.01, 1366x768 → 1.16, 1440x900 → 1.22, 1920x1080 → 1.6). Sets the
+ *  `sw-laptop` class and `--sw-z` on <html> (rules in $swInstallCSS and src/web/style.css). Phones and tablets: no class, zoom 1. */
+function $swZoomSync() {
+  if (typeof document === 'undefined' || typeof matchMedia === 'undefined') return;
+  const lap = matchMedia('(orientation: landscape) and (min-width: 900px) and (pointer: fine)').matches;
+  const z = lap ? Math.round(100 * Math.min(1.6, Math.max(1, Math.min(innerWidth / 1180, innerHeight / 650)))) / 100 : 1;
+  const de = document.documentElement;
+  if (lap) de.style.setProperty('--sw-z', String(z)); else de.style.removeProperty('--sw-z');
+  de.classList.toggle('sw-laptop', lap);
+  const was = SwiftUIKit.laptop; SwiftUIKit.zoom = z; SwiftUIKit.laptop = lap;
+  if (was !== lap) for (const f of $swZoomSync.on) { try { f(lap); } catch (e) { console.error(e); } }
+}
+$swZoomSync.on = new Set();
+/** The kit's laptop zoom; $swK(el): window pixels per own pixel of an element (every zoom and transform above it), to turn pointer
+ *  positions into the element's own pixels. */
+function $swZ() { return SwiftUIKit.zoom || 1; }
+function $swK(el) { const w = el?.offsetWidth; if (w) { const r = el.getBoundingClientRect(); if (r.width) return r.width / w; } return $swZ(); }
 function $swInstallCSS() {
   if ($swCSS) return; $swCSS = true;
+  $swZoomSync(); addEventListener('resize', $swZoomSync);
   const st = document.createElement('style');
   st.textContent = `.sw-root, .sw-root * { box-sizing: border-box; }
 .sw-root { user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; color: #fff; font: 17px/1.19 "Inter", system-ui, sans-serif; }
@@ -8280,19 +8302,25 @@ function $swInstallCSS() {
 .sw-main { padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); }
 @media (min-width: 700px) and (orientation: landscape) {
   .sw-spread { width: auto !important; max-width: none !important; align-self: stretch !important; justify-self: stretch !important;
-    margin-left: calc(50% - 50vw + env(safe-area-inset-left, 0px)) !important; margin-right: calc(50% - 50vw + env(safe-area-inset-right, 0px)) !important; }
+    margin-left: calc(50% - 50vw / var(--sw-z, 1) + env(safe-area-inset-left, 0px)) !important; margin-right: calc(50% - 50vw / var(--sw-z, 1) + env(safe-area-inset-right, 0px)) !important; }
 }
 @media (min-width: 900px) and (orientation: landscape) {
   .sw-page { width: auto !important; max-width: none !important; align-self: stretch !important; justify-self: stretch !important;
-    margin-left: calc(50% - 50vw + env(safe-area-inset-left, 0px)) !important; margin-right: calc(50% - 50vw + env(safe-area-inset-right, 0px)) !important; }
-  .sw-page .sw-pw { max-width: min(var(--sw-pw, 620px), calc(100vw - 48px)) !important; width: 100% !important; margin-left: auto !important; margin-right: auto !important; }
+    margin-left: calc(50% - 50vw / var(--sw-z, 1) + env(safe-area-inset-left, 0px)) !important; margin-right: calc(50% - 50vw / var(--sw-z, 1) + env(safe-area-inset-right, 0px)) !important; }
+  .sw-page .sw-pw { max-width: min(var(--sw-pw, 620px), calc(100vw / var(--sw-z, 1) - 48px)) !important; width: 100% !important; margin-left: auto !important; margin-right: auto !important; }
   .sw-page-grid .sw-vgrid { grid-template-columns: var(--sw-wcols) !important; }
 }
 @media (hover: hover) and (pointer: fine) {
   .sw-root [role=button]:not([aria-disabled=true]) { transition: filter 0.12s ease; }
   .sw-root [role=button]:not([aria-disabled=true]):hover { filter: brightness(1.15) drop-shadow(0 0 6px rgba(255, 170, 80, 0.35)); }
 }
-.sw-root [role=button]:focus-visible { outline: 3px solid rgba(255, 255, 255, 0.9) !important; outline-offset: 3px; border-radius: 14px; }`;
+.sw-root [role=button]:focus-visible { outline: 3px solid rgba(255, 255, 255, 0.9) !important; outline-offset: 3px; border-radius: 14px; }
+html.sw-laptop .sw-root { zoom: var(--sw-z, 1); }
+html.sw-laptop .sw-col { --sw-cz: ${$SW_CZ}; zoom: ${$SW_CZ}; }
+html.sw-laptop .sw-page .sw-pw { --sw-cz: ${$SW_CZ}; zoom: ${$SW_CZ}; max-width: min(var(--sw-pw, 620px), calc(100vw / var(--sw-z, 1) / ${$SW_CZ} - 48px)) !important; }
+html.sw-laptop .sw-noz { zoom: calc(1 / var(--sw-z, 1)); }
+html.sw-laptop .sw-lap-hide { display: none !important; }
+html:not(.sw-laptop) .sw-lap-only { display: none !important; }`;
   document.head.appendChild(st);
 }
 
@@ -8976,7 +9004,7 @@ class $Geo extends $Measured {
     if (this.$w != null) {
       const el = this.base, w = this.$w, hh = this.$h;
       const proxy = { size: CGSize(w, hh), safeAreaInsets: new EdgeInsets(), frame: o => {
-        if (o?.in === 'global' && el?.getBoundingClientRect) { const r = el.getBoundingClientRect(), rr = SwiftUIKit.root?.getBoundingClientRect() ?? { left: 0, top: 0 }; return CGRect(r.left - rr.left, r.top - rr.top, r.width, r.height); }
+        if (o?.in === 'global' && el?.getBoundingClientRect) { const r = el.getBoundingClientRect(), rr = SwiftUIKit.root?.getBoundingClientRect() ?? { left: 0, top: 0 }, z = $swK(el); return CGRect((r.left - rr.left) / z, (r.top - rr.top) / z, r.width / z, r.height / z); }
         return CGRect(0, 0, w, hh);
       } };
       kid = $r(gr.fn(proxy), ctx, kp + '/g', 'z', 'g');
@@ -9458,7 +9486,7 @@ function $swOn(d, ev, fn) {
   if (ev === 'onClick') d.s.touchAction = d.s.touchAction ?? 'manipulation';
   return d;
 }
-function $swLocal(e) { const r = e.currentTarget.getBoundingClientRect(); return CGPoint(e.clientX - r.left, e.clientY - r.top); }
+function $swLocal(e) { const r = e.currentTarget.getBoundingClientRect(), z = $swK(e.currentTarget); return CGPoint((e.clientX - r.left) / z, (e.clientY - r.top) / z); }
 
 // MARK: Gestures
 
@@ -9484,15 +9512,15 @@ function $swGesture(d, g) {
   // DragGesture
   const minD = g.o.minimumDistance ?? 10;
   const val = (st, e) => {
-    const r = st.rect, loc = CGPoint(e.clientX - r.left, e.clientY - r.top), tx = loc.x - st.start.x, ty = loc.y - st.start.y;
-    const vx = st.vx ?? 0, vy = st.vy ?? 0;
+    const r = st.rect, z = st.k, loc = CGPoint((e.clientX - r.left) / z, (e.clientY - r.top) / z), tx = loc.x - st.start.x, ty = loc.y - st.start.y;
+    const vx = (st.vx ?? 0) / z, vy = (st.vy ?? 0) / z;
     return { location: loc, startLocation: st.start, translation: CGSize(tx, ty), velocity: CGSize(vx, vy), time: new Date(),
       predictedEndLocation: CGPoint(loc.x + vx * 0.25, loc.y + vy * 0.25), predictedEndTranslation: CGSize(tx + vx * 0.25, ty + vy * 0.25) };
   };
   d = $swOn(d, 'onPointerDown', e => {
     if (e.button > 0) return;
     const el = e.currentTarget, r = el.getBoundingClientRect();
-    el.$swDrag = { id: e.pointerId, rect: r, start: CGPoint(e.clientX - r.left, e.clientY - r.top), on: false, t: e.timeStamp, x: e.clientX, y: e.clientY, vx: 0, vy: 0 };
+    el.$swDrag = { id: e.pointerId, rect: r, k: $swK(el), start: CGPoint((e.clientX - r.left) / $swK(el), (e.clientY - r.top) / $swK(el)), on: false, t: e.timeStamp, x: e.clientX, y: e.clientY, vx: 0, vy: 0 };
   });
   d = $swOn(d, 'onPointerMove', e => {
     const el = e.currentTarget, st = el.$swDrag; if (!st || st.id !== e.pointerId) return;
@@ -10029,7 +10057,9 @@ class $Present extends Component {
   }
 }
 // (centred by margins, not a transform: a transform would make the page's ignoresSafeArea backgrounds (position: fixed) stop at the column)
-const $SW_COL = { position: 'absolute', top: 0, bottom: 0, left: 0, right: 0, marginLeft: 'auto', marginRight: 'auto', width: 'min(100vw, 430px)', display: 'flex', flexDirection: 'column', pointerEvents: 'none' };
+// (web, Round 13B: class sw-col: on a laptop the sheets and covers are drawn $SW_CZ bigger again than the rest: their phone-sized captions)
+const $SW_CZ = 1.12;
+const $SW_COL = { position: 'absolute', top: 0, bottom: 0, left: 0, right: 0, marginLeft: 'auto', marginRight: 'auto', width: 'min(calc(100vw / var(--sw-z, 1) / var(--sw-cz, 1)), 430px)', display: 'flex', flexDirection: 'column', pointerEvents: 'none' };
 class $Layer extends Component {
   render() {
     const { pr, k, a, ctx, kp, item } = this.props;
@@ -10042,16 +10072,16 @@ class $Layer extends Component {
     if (k === 'fullScreenCover') {
       return h('div', { style: { position: 'absolute', inset: 0 } },
         h('div', { 'data-pback': 1, key: 'b', style: { position: 'absolute', inset: 0, background: '#000' } }),
-        h('div', { 'data-pbox': 1, key: 'c', style: { ...$SW_COL, alignItems: 'stretch', pointerEvents: 'auto' } }, body));
+        h('div', { 'data-pbox': 1, key: 'c', class: 'sw-col', style: { ...$SW_COL, alignItems: 'stretch', pointerEvents: 'auto' } }, body));
     }
     // sheet
     const det = (pres.detents ?? ['large'])[0];
-    const H0 = globalThis.innerHeight || 800;
+    const H0 = (globalThis.innerHeight || 800) / $swZ() / (SwiftUIKit.laptop ? $SW_CZ : 1);
     const hh = det === 'medium' ? H0 * 0.5 : det?.height ? det.height + 20 : det?.fraction ? H0 * det.fraction : H0 - 54;
     const bg = pres.bg ? ($swBg(pres.bg) ?? { background: $swCss(pres.bg) }) : { background: '#1c1c1e' };
     return h('div', { style: { position: 'absolute', inset: 0 } },
       h('div', { 'data-pback': 1, key: 'b', onClick: () => pr.$dismiss(), style: { position: 'absolute', inset: 0, background: 'rgba(0,0,0,0.3)', pointerEvents: 'auto' } }),
-      h('div', { key: 'c', style: { ...$SW_COL, justifyContent: 'flex-end' } },
+      h('div', { key: 'c', class: 'sw-col', style: { ...$SW_COL, justifyContent: 'flex-end' } },
         h('div', { 'data-pbox': 1, style: { ...bg, height: hh + 'px', borderRadius: (pres.radius ?? 18) + 'px ' + (pres.radius ?? 18) + 'px 0 0', display: 'flex', flexDirection: 'column', alignItems: 'stretch', position: 'relative', pointerEvents: 'auto', overflow: 'hidden' } },
           pres.indicator === 'visible' ? h('div', { key: 'i', style: { position: 'absolute', top: '5px', left: '50%', transform: 'translateX(-50%)', width: '36px', height: '5px', borderRadius: '3px', background: 'rgba(255,255,255,0.3)' } }) : null,
           h('div', { key: 'v', style: { flex: '1 1 0px', display: 'flex', flexDirection: 'column', alignItems: 'center', minHeight: 0, pointerEvents: 'none' } }, body))));
@@ -18675,6 +18705,7 @@ extend(Game, class {
           }
           if (abs(World.x(this.runner.lane) - o.x) < o.halfW + (o.motion == null ? 0 : 1.2) && d < vv * 0.25 && this.runner.grounded) { this.runner.input(Swipe.up); }
         } else if (o.kind === ObKind.bar || o.kind === ObKind.drone) {
+          if (abs(World.x(want) - o.x) >= o.halfW + 0.3 && abs(p.x - o.x) >= o.halfW + 0.3) { break sw; }      // (spec v2 G4: a hurdle in another lane is none of his business: no slide, and no dive that kills a jump over a crate)
           if (d < vv * 0.3 && this.runner.grounded && this.runner.slideT <= 0) { this.runner.input(Swipe.down); }
           else if (d < vv * 0.32 && !this.runner.grounded && this.runner.wall == null && this.runner.vy > -17 && p.y < o.y1 + 0.5 && this.world.roof({atZ: o.z0, x: p.x}) != null) { this.runner.input(Swipe.down); }      // in the air as it comes: dive, and land in a roll under it
         } else if (o.kind === ObKind.pad) {
@@ -25619,8 +25650,9 @@ SwiftEnum.cases(RunnerEvent,
    crash: 1, fall: 1});
 
 class Runner {
-  static gravity = 30; static jumpV = 9.6; static flipV = 9.0; static padV = 17.5; static rushTime = 8; static laneSnap = 34;
+  static gravity = 30; static jumpV = 9.6; static flipV = 9.0; static padV = 17.5; static rushTime = 8; static laneSnap = 40;      // (spec v2 G2a: was 34; in the new lane to 10 cm in 0.12 s, was 0.14 s)
   static chainGap = 2.5; static closeCallTime = 0.22;          // GAMEPLAY-10 A4, A3
+  static sideReach = 0.7; static slideQueue = 0.3;            // spec v2 G3: sideways distance counts 0.7 while changing lanes; G2b: a slide asked for during a haul-up waits this long
 
   world = null;
   /// What pulls him down: less on the Moon (World.moonG).
@@ -25668,9 +25700,9 @@ class Runner {
   realm = null;                     // which of them
   velX = 0;
 
-  coyote = 0; jumpBuffer = 0; rollBuffer = 0; wallCooldown = 0;
+  coyote = 0; jumpBuffer = 0; rollBuffer = 0; slideBuffer = 0; wallCooldown = 0; lastCollect = null;
   wallEntryY = 0; peakY = 0; lastGroundY = 0; lastRoofEnd = 0;
-  lastLaneChange = -9; prevLane = 0; lastOrb = -9; orbStreak = 0; clock = 0; slidStamp = -9;
+  lastLaneChange = -9; prevLane = 0; laneFrom = 0; lastOrb = -9; orbStreak = 0; clock = 0; slidStamp = -9;
   kong = false; airTricks = 0; carry = 0;
   finalScore = null;            // frozen at the moment of the crash: sliding to a stop earns nothing
   // GAMEPLAY-10 A3-A5: skill. skill = every trick's points (as scored) + CLOSE CALL + THREAD + chain bonuses (all already in bonus too).
@@ -25714,9 +25746,9 @@ class Runner {
   }
 
   reset() {
-    this.pos = V3(0, 0, 0); this.vy = 0; this.speed = 0; this.lane = 0; this.prevLane = 0; this.grounded = true; this.jumps = 0; this.slideT = 0; this.stumbleT = 0; this.spin = -1; this.spinDir = 1; this.twist = -1; this.rollT = -1; this.vaultT = -1;
+    this.pos = V3(0, 0, 0); this.vy = 0; this.speed = 0; this.lane = 0; this.prevLane = 0; this.laneFrom = 0; this.grounded = true; this.jumps = 0; this.slideT = 0; this.stumbleT = 0; this.spin = -1; this.spinDir = 1; this.twist = -1; this.rollT = -1; this.vaultT = -1;
     this.grinding = false; this.mantle = null; this.wall = null; this.dead = false; this.falling = false; this.finalScore = null; this.phase = 0; this.lean = 0; this.flow = 0; this.rush = false; this.rushT = 0; this.bonus = 0; this.orbs = 0; this.events = [];
-    this.coyote = 0; this.jumpBuffer = 0; this.rollBuffer = 0; this.wallCooldown = 0; this.peakY = 0; this.lastGroundY = 0; this.lastRoofEnd = 1e9; this.lastLaneChange = -9; this.lastOrb = -9; this.orbStreak = 0; this.clock = 0;
+    this.coyote = 0; this.jumpBuffer = 0; this.rollBuffer = 0; this.slideBuffer = 0; this.lastCollect = null; this.wallCooldown = 0; this.peakY = 0; this.lastGroundY = 0; this.lastRoofEnd = 1e9; this.lastLaneChange = -9; this.lastOrb = -9; this.orbStreak = 0; this.clock = 0;
     this.kong = false; this.airTricks = 0; this.carry = 0;
     this.powerLeft = Array.repeating(0, Power.allCases.count); this.gliding = false; this.graceT = 0; this.looks = Runner.maxLooks; this.looksT = 0; this.letterMask = 0; this.handsomeT = 0;
     this.word = 0; this.wordsDone = 0; this.tier = 0; this.warping = false; this.realm = null; this.velX = 0;
@@ -25784,7 +25816,7 @@ class Runner {
       if (w != null) {                                                          // kick off the wall back towards the middle
         this.wall = null; this.wallCooldown = 0.6; this.vy = 8.8 * this.boost; this.grounded = false; this.jumps = 1; this.prevLane = this.lane; this.lane -= sign(w.side); this.peakY = this.pos.y;
         this.events.append(RunnerEvent.wallJump); this.trick("WALL KICK", 30, {flow: 0.5}); this.airTricks += 1;
-      } else if (this.mantle != null) { this.jumpBuffer = 0.25; }
+      } else if (this.mantle != null) { this.jumpBuffer = 0.25; this.slideBuffer = 0; }
       else if (this.grounded || this.coyote > 0) {
         if (this.slideT > 0) {                                                  // popping out of a slide throws a backflip
           this.takeOff(Runner.jumpV * 1.1 * this.boost); this.spin = 0; this.spinDir = -1; this.airTricks = 1;
@@ -25803,7 +25835,8 @@ class Runner {
       break;
     }
     case Swipe.down:
-      if (this.mantle != null || this.wall != null) break;
+      if (this.mantle != null) { this.slideBuffer = Runner.slideQueue; this.jumpBuffer = 0; break; }      // (spec v2 G2b: hauling up: the slide goes off the moment he is up)
+      if (this.wall != null) break;
       if (this.grounded) {
         if (this.rollT >= 0) { this.rollT = -1; }                               // a roll flows straight into a slide
         if (this.slideT < 0.3) { this.slideT = 0.78; this.slidStamp = this.clock; this.events.append(RunnerEvent.slide); }
@@ -25827,6 +25860,7 @@ class Runner {
 
   shift(s) {
     const to = max(-World.maxLane, min(World.maxLane, this.lane + (s === Swipe.right ? 1 : -1)));
+    if (to !== this.lane && this.clock - this.lastLaneChange > 0.3) { this.laneFrom = this.lane; }      // (spec v2 G2d: the lane a quick double swipe started from)
     if (to !== this.lane) { this.prevLane = this.lane; this.lane = to; this.lastLaneChange = this.clock; this.events.append(RunnerEvent.lane); this.watchCloseCall(); }
   }
   /// GAMEPLAY-10 A3: the lane he has just left held something that would have hit him in under 0.22 s: if he now gets past it clean,
@@ -25896,7 +25930,7 @@ class Runner {
 
     const target = World.speed({at: this.distance}) * (this.rush ? 1.1 : 1) * (this.stumbleT > 0 ? 0.7 : 1) * (this.flying ? 1.3 : 1) * (this.handsome ? this.glory.speed : 1) * (this.warping && this.realm === Realm.tunnel ? 1.15 : 1) * (this.has(Power.slowmo) ? 0.7 : 1) * (this.has(Power.sprint) ? 1.45 : 1) * (this.warping && this.realm !== Realm.tunnel ? 0.72 : 1);      // (Heaven, Hell and his own world: slower, so that what they drop can be caught)
     this.speed += clamp(target - this.speed, -22 * dt, (this.flying || this.has(Power.sprint) ? 16 : 8) * dt);
-    this.stumbleT = max(0, this.stumbleT - dt); this.slideT = max(0, this.slideT - dt); this.wallCooldown -= dt; this.jumpBuffer -= dt; this.rollBuffer -= dt;
+    this.stumbleT = max(0, this.stumbleT - dt); this.slideT = max(0, this.slideT - dt); this.wallCooldown -= dt; this.jumpBuffer -= dt; this.rollBuffer -= dt; this.slideBuffer -= dt;
     if (this.rollT >= 0) { this.rollT += dt / 0.5; if (this.rollT >= 1) { this.rollT = -1; } }
     if (this.spin >= 0) { this.spin += dt / 0.56; if (this.spin >= 1) { this.spin = -1; } }
     if (this.twist >= 0) { this.twist += dt / 0.46; if (this.twist >= 1) { this.twist = -1; } }
@@ -25916,7 +25950,7 @@ class Runner {
       const m = this.mantle.copy();
       m.t += dt / 0.27;
       this.pos = this.pos.withY(lerp(m.y0, m.y1, smooth(0, 0.8, m.t))); this.pos = this.pos.plusZ(this.speed * 0.55 * dt);
-      if (m.t >= 1) { this.mantle = null; this.grounded = true; this.jumps = 0; this.vy = 0; this.pos = this.pos.withY(m.y1); this.lastGroundY = m.y1; this.lastRoofEnd = 1e9; if (this.jumpBuffer > 0) { this.jumpBuffer = 0; this.takeOff(Runner.jumpV * this.boost); this.events.append(RunnerEvent.jump); } } else { this.mantle = m; }
+      if (m.t >= 1) { this.mantle = null; this.grounded = true; this.jumps = 0; this.vy = 0; this.pos = this.pos.withY(m.y1); this.lastGroundY = m.y1; this.lastRoofEnd = 1e9; if (this.jumpBuffer > 0) { this.jumpBuffer = 0; this.takeOff(Runner.jumpV * this.boost); this.events.append(RunnerEvent.jump); } else if (this.slideBuffer > 0) { this.slideBuffer = 0; this.slideT = 0.78; this.slidStamp = this.clock; this.events.append(RunnerEvent.slide); } } else { this.mantle = m; }
       this.steer(dt, {to: World.x(this.lane)});
       this.collect(world, dt);
       return;
@@ -26027,11 +26061,13 @@ class Runner {
       // a stumble instead of a wipeout: he only clipped the top of a crate, or he swerved sideways into something he was already alongside
       const clipped = o.kind === ObKind.low && this.pos.y > o.y0 + 0.5;
       const sideOn = o.climb && this.pos.z > o.z0 + 0.6 && this.prevLane !== this.lane && abs(World.x(this.prevLane) - o.x) >= o.halfW + 0.28;      // into the side of a train or a container, not its end
-      const brushed = (o.kind === ObKind.low || o.kind === ObKind.wall) && (this.clock - this.lastLaneChange < 0.3 || sideOn) && this.prevLane !== this.lane && abs(World.x(this.prevLane) - o.x) >= o.halfW + 0.28;
+      // (spec v2 G2d: a quick two-lane dash clipping the middle lane's crate bounces him back to the lane the dash started from)
+      const back = abs(World.x(this.prevLane) - o.x) >= o.halfW + 0.28 ? this.prevLane : this.laneFrom !== this.lane && abs(this.laneFrom - this.lane) === 2 && abs(World.x(this.laneFrom) - o.x) >= o.halfW + 0.28 ? this.laneFrom : null;
+      const brushed = (o.kind === ObKind.low || o.kind === ObKind.wall) && (this.clock - this.lastLaneChange < 0.3 || sideOn) && this.prevLane !== this.lane && back != null;
       if ((clipped || brushed) && this.looks > 1) {
         this.breakChain();
         this.looks -= 1; this.looksT = 0; this.stumbleT = 0.9; this.graceT = 0.45; this.kong = false; this.vaultT = -1; this.loseFlow();
-        if (brushed) { this.lane = this.prevLane; this.lastLaneChange = this.clock; }      // bounced back into the lane he came from
+        if (brushed) { this.lane = back; this.lastLaneChange = this.clock; }      // bounced back into the lane he came from
         else { o.done = true; this.vy = max(this.vy, 4.5); this.grounded = false; this.jumps = 2; this.peakY = this.pos.y; this.airTricks = 0; }
         this.events.append(RunnerEvent.stumble);
         continue;
@@ -26111,9 +26147,18 @@ class Runner {
   collect(world, dt) {
     // coins come to him only with the magnet (or when he is Super Handsome or better): otherwise he has to touch them
     const pull = this.has(Power.magnet) || (this.handsome && this.tier >= 1) ? 9 : 0, c = V3(this.pos.x, this.pos.y + 0.9, this.pos.z);
+    // spec v2 G3: the touch is swept from where he was at the last check (no orb slips between two frames at top speed on a slow machine),
+    // and while he is changing lanes sideways distance counts 0.7 (a weave is collectable at top speed: THREAD window >= 0.1 s at 20-60 fps)
+    let from = this.lastCollect; this.lastCollect = c;
+    if (from == null || c.z - from.z > 6 || c.z < from.z) { from = c; }
+    const kx = abs(this.velX) > 1 ? Runner.sideReach : 1, sx = (c.x - from.x) * kx, sy = c.y - from.y, sz = c.z - from.z, ss = sx * sx + sy * sy + sz * sz;
     for (const o of world.orbs) {
       if (!(!o.taken && abs(o.p.z - c.z) < max(4, pull))) continue;
       let d = simd_distance(o.p, c);
+      if (pull === 0) {                                                         // closest approach along the swept path
+        const ax = (from.x - o.p.x) * kx, ay = from.y - o.p.y, az = from.z - o.p.z, u = ss > 0 ? clamp(-(ax * sx + ay * sy + az * sz) / ss, 0, 1) : 0;
+        d = sqrt((ax + sx * u) ** 2 + (ay + sy * u) ** 2 + (az + sz * u) ** 2);
+      }
       if (d < pull && d > 0.01) {                                               // drawn in, always faster than he runs so none trail behind
         const step = min(d, max(d * (1 - exp(-16 * dt)), (this.speed + 12) * dt));
         o.p = o.p.add(c.sub(o.p).div(d).mul(step)); d -= step;
@@ -31693,25 +31738,46 @@ class World extends SwiftObject {
     }
     return true;
   }
-  /// The coins in the open lane of a row (the `if let open = ... { orbLine(...); freeLane = open }` places): a straight line as before, or
-  /// (0.35 below 600 m, 0.55 above) a weave from a free lane next to it into the open lane, its last orb 4 m before the row; above
-  /// 1500 m one weave in three is an S through all three lanes (only when the open lane is an outer one: the S has to end in it).
+  /// The coins in the open lane of a row (the `if let open = ... { orbLine(...); freeLane = open }` places): a straight line, or a weave
+  /// from a free lane next to it into the open lane, its last orb 4 m before the row.
+  /// GAMEPLAY-10 spec v2 (Round 13) G1: the weave starts in the lane he is coming from (`freeLane`, the last row's way through) whenever
+  /// that is next to the open lane, so the coins draw the dodge itself and two rows in a row make one zigzag; two lanes over it is the S
+  /// through the middle. Odds: a move needed 0.7 below 600 m, 0.8 above; no move needed 0.25 / 0.45 (then a weave in from a side lane,
+  /// and above 1500 m one weave in three is the S through all three lanes, as in spec v1).
   orbOpen(sec, {lane: open, z, n, y, step = 1.7} = {}) {
-    const zc = this.cursorZ, roll = Dice.unit();
-    if (roll < (zc < 600 ? 0.35 : 0.55)) {
+    const zc = this.cursorZ, roll = Dice.unit(), from = this.freeLane, move = abs(from - open);
+    if (roll < (move > 0 ? (zc < 600 ? World.weaveMove : World.weaveMoveLate) : (zc < 600 ? 0.25 : 0.45))) {
       const row = this.obstacles.filter(o => o.z0 > z - 1.5 && o.z0 < z + 3.5).map(o => o.z0).min() ?? z, last = row - 4, ground = y - 0.9;
-      const s = zc > 1500 && Dice.int([0, 2]) === 0 && abs(open) === World.maxLane;
-      if (s) {
+      const s = move === 2 || (move === 0 && zc > 1500 && Dice.int([0, 2]) === 0 && abs(open) === World.maxLane);
+      if (s && abs(open) === World.maxLane) {
         const via = 0, a = -open, xs = this.weaveXs({from: a, to: open, via: via}), z0 = last - 11 * 1.7;
         if (this.weaveFree(xs, {z: z0, y: ground, step: 1.7})) { this.orbWeave(sec, {from: a, to: open, z: z0, y: ground, n: 12, step: 1.7, via: via}); return; }
       }
       const z0 = last - 7 * 1.7;
-      for (const a of Dice.shuffled([open - 1, open + 1].filter(l => abs(l) <= World.maxLane))) {
+      const sides = Dice.shuffled([open - 1, open + 1].filter(l => abs(l) <= World.maxLane));
+      for (const a of move === 1 ? [from, ...sides.filter(l => l !== from)] : sides) {
         const xs = this.weaveXs({from: a, to: open});
         if (this.weaveFree(xs, {z: z0, y: ground, step: 1.7})) { this.orbWeave(sec, {from: a, to: open, z: z0, y: ground, n: 8, step: 1.7}); return; }
       }
     }
     this.orbLine(sec, {lane: open, z: z, n: n, y: y, step: step});
+  }
+  static weaveMove = 0.7; static weaveMoveLate = 0.8;            // (spec v2 G1: the odds of a weave when the row needs a lane change)
+  /// Spec v2 G1b: "duck" coins: a low line at slide height through the z of something to slide under (centred on z), so a slide takes
+  /// them all; running upright he would hit what is overhead.
+  orbDuck(sec, {lane, z, y, n = 5, step = 1.7} = {}) {
+    this.orbLine(sec, {lane: lane, z: z - (n - 1) * step / 2, n: n, y: y + 0.55, step: step});
+  }
+  /// Spec v2 G1c: a zigzag through consecutive rows (the slalom): one weave from the gap of the row before (`fromZ`, his lane `from`) to
+  /// the gap of this row (`to`, at `rowZ`): first orb 1 m before the row before, last orb 4 m before this one, spacing to fit (1.2-2.4 m).
+  /// Falls back to a straight line in the open lane when the gap is too short or something stands in the way.
+  orbZigzag(sec, {from, to, fromZ, rowZ, y} = {}) {
+    const last = rowZ - 4, step = (last - (fromZ - 1)) / 7, ground = y;
+    if (from !== to && abs(from - to) === 1 && step >= 1.2) {
+      const st = min(step, 2.4), z0 = last - 7 * st, xs = this.weaveXs({from: from, to: to});
+      if (this.weaveFree(xs, {z: z0, y: ground, step: st})) { this.orbWeave(sec, {from: from, to: to, z: z0, y: ground, n: 8, step: st}); return; }
+    }
+    this.orbLine(sec, {lane: to, z: rowZ - 2.5, n: 3, y: y + 0.9});
   }
 
   low(sec, {lane, z, y} = {}) {
@@ -34643,10 +34709,14 @@ extend(World, class {
       let air = true;
       const s = Dice.unit();
       if (s < 0.09 && hard > 0.08 && z + v * 1.2 + 8 < end) {           // slalom: three rows of walls, the way through swapping sides each time
-        let free = this.freeLane;
+        let free = this.freeLane, prevZ = z;
         for (let i = 0; i < 3; i++) {
+          const before = free;
           free = free >= m ? m - 1 : free <= -m ? 1 - m : free + (Dice.bool() ? 1 : -1);
-          this.wallRow(sec, {z: z, y: y, free: [free]}); this.orbLine(sec, {lane: free, z: z - 2.5, n: 3, y: y + 0.9});
+          this.wallRow(sec, {z: z, y: y, free: [free]});
+          if (i === 0) { this.orbOpen(sec, {lane: free, z: z - 2.5, n: 3, y: y + 0.9}); }      // (spec v2 G1c: the coins zigzag from gap to gap)
+          else { this.orbZigzag(sec, {from: before, to: free, fromZ: prevZ, rowZ: z, y: y}); }
+          this.freeLane = free; prevZ = z;
           if (i < 2) { z += v * 0.5 + 2.5; }
         }
         this.freeLane = free; air = false;
@@ -34668,13 +34738,13 @@ extend(World, class {
         const whole = Dice.unit() < 0.45 + 0.35 * hard;
         const lanes = Dice.shuffled(all).prefix(whole ? all.count : Dice.int([1, max(1, all.count - 1)]));
         for (const l of lanes) { this.low(sec, {lane: l, z: z, y: y}); }
-        this.orbArc(sec, {lane: lanes.first, z: z, v: v, y: y});
+        this.orbArc(sec, {lane: lanes.first, z: z, v: v, y: y});      // (spec v2 G1a: the hop)
         if (Dice.unit() < 0.25) { this.orbArc(sec, {lane: lanes.first, z: z, v: v, y: y + 1.3, rise: 1.5, span: 0.42}); }      // a second arc higher up, for whoever flips over
         if (!whole) { const open = all.first_where(e => !lanes.contains(e)); if (open != null) { this.freeLane = open; air = false; } }
       } else if (r < 0.36) {
         this.bar(sec, {z: z, y: y});
         if (Dice.unit() < 0.35) { this.orbArc(sec, {lane: this.anyLane(), z: z, v: v, y: y + 0.9, rise: 1.9, span: 0.42}); }         // coins over the top: a double jump instead of a slide
-        else { this.orbLine(sec, {lane: this.anyLane(), z: z - 3.4, n: 5, y: y + 0.55}); }
+        else { this.orbDuck(sec, {lane: this.anyLane(), z: z, y: y}); }                                       // (spec v2 G1b: the duck)
       } else if (r < 0.50) {                                            // walls: one lane left open (two, early on), never more than two lanes from the last opening
         const reach = lastGap >= v * 0.8 ? 2 : 1;                      // (two lanes over only with time to get there: right after the last row it was a two-swipe dash in under half a second)
         let free = max(-m, min(m, this.freeLane + Dice.int([-reach, reach])));
@@ -34686,14 +34756,18 @@ extend(World, class {
       } else if (r < 0.68) {                                            // a mixed row: something different in each lane, one left clear (late on, even that one has a hurdle in it)
         air = this.mixedRow(sec, {z: z, y: y, hard: hard});
       } else if (r < 0.78 && hard > 0.12) {                             // a drone sweeping the roof
-        this.drone(sec, {z: z, y: y}); this.orbLine(sec, {lane: this.anyLane(), z: z - 3.4, n: 5, y: y + 0.55});
+        this.drone(sec, {z: z, y: y}); this.orbDuck(sec, {lane: this.anyLane(), z: z, y: y});
       } else if (r < 0.88 && hard > 0.15 && z + v * 0.8 + 3 < end) {    // jump the crates, then straight into a slide
         for (const l of all) { this.low(sec, {lane: l, z: z, y: y}); }
+        const lane = this.anyLane(); this.orbArc(sec, {lane: lane, z: z, v: v, y: y});      // (spec v2 G1a+b: hop the crates, then duck the pipe, in one lane)
         z += v * 0.8 + 2;
-        this.bar(sec, {z: z, y: y});
+        this.bar(sec, {z: z, y: y}); this.orbDuck(sec, {lane: lane, z: z, y: y});
       } else if (z0 < 260 && Dice.unit() < 0.5) {                       // a breather, but only in the first stretch of a run
         const a = this.anyLane(), b = max(-m, min(m, a + (Dice.bool() ? 1 : -1)));
-        this.orbLine(sec, {lane: a, z: z - 2, n: 3, y: y + 0.9}); this.orbLine(sec, {lane: b, z: z + 4, n: 3, y: y + 0.9}); air = false;
+        const xs = this.weaveXs({from: a, to: b});      // (spec v2 G1c: a practice weave from one lane to the next, nothing in the way; the next row's coins carry on from b)
+        if (this.weaveFree(xs, {z: z - 2, y: y, step: 1.3})) { this.orbWeave(sec, {from: a, to: b, z: z - 2, y: y, n: 8, step: 1.3}); this.freeLane = b; }
+        else { this.orbLine(sec, {lane: a, z: z - 2, n: 3, y: y + 0.9}); this.orbLine(sec, {lane: b, z: z + 4, n: 3, y: y + 0.9}); }
+        air = false;
       } else {
         air = this.mixedRow(sec, {z: z, y: y, hard: hard});
       }
@@ -34719,8 +34793,12 @@ extend(World, class {
       else if (u < 0.8) { this.low(sec, {lane: l, z: z, y: y}); }
       else { this.hurdle(sec, {lane: l, z: z, y: y}); }
     }
+    if (hard > 0.45 && Dice.unit() < 0.3 * hard) {                   // (spec v2 G1a/b: a hurdle in the clear lane: coins over it or under it, not into it)
+      this.hurdle(sec, {lane: free, z: z, y: y});
+      if (Dice.bool()) { this.orbArc(sec, {lane: free, z: z, v: World.speed({at: this.cursorZ}), y: y, rise: 1.1, span: 0.2}); } else { this.orbDuck(sec, {lane: free, z: z, y: y}); }
+      this.freeLane = free; return true;
+    }
     this.orbOpen(sec, {lane: free, z: z - 3, n: 3, y: y + 0.9}); this.freeLane = free;
-    if (hard > 0.45 && Dice.unit() < 0.3 * hard) { this.hurdle(sec, {lane: free, z: z, y: y}); return true; }
     return false;
   }
 });
@@ -35470,7 +35548,7 @@ class RootView extends View {
   get body() {
     const game = this.game, state = this.state;
     return new ZStack(() => [
-      new GameView({game: game}).ignoresSafeArea(),
+      new GameView({game: game}).webClass('sw-noz').ignoresSafeArea(),      // (web: the 3D picture is not scaled with a laptop's UI zoom: full resolution, touches in its own pixels)
       (() => {
         const paper = Art.paperGrain(state.place);                      // the Great Wave and the ink mountains: the whole picture on paper
         return paper != null ? new Image({uiImage: paper}).resizable({resizingMode: 'tile'}).blendMode('multiply').opacity(0.35).ignoresSafeArea().allowsHitTesting(false) : null;
@@ -35658,7 +35736,7 @@ class SwitchButton extends View {
           left === 0 ? new Image({systemName: "arrow.left.arrow.right"}).font(Font.system({size: 18, weight: 'black'})).foregroundStyle(gold)
           : left > 0 ? new Text(`${left}`).font(display(19)).foregroundStyle(Color.white).monospacedDigit() : null,
         ]),
-        new Text(this.to).font(Font.system({size: 9, weight: 'black', design: 'rounded'})).foregroundStyle(left === 0 ? ink : Color.white).lineLimit(1).minimumScaleFactor(0.6).frame({maxWidth: 84})
+        new Text(this.to).font(Font.system({size: SwiftUIKit.laptop ? 11 : 9, weight: 'black', design: 'rounded'})).foregroundStyle(left === 0 ? ink : Color.white).lineLimit(1).minimumScaleFactor(0.6).frame({maxWidth: SwiftUIKit.laptop ? 160 : 84})      // (web: on a laptop the city's name is read from further away)
           .padding('horizontal', 6).padding('vertical', 2).background(left === 0 ? new AnyShapeStyle(gold) : new AnyShapeStyle(Color.black.opacity(0.5)), {in: new Capsule()}),
       ])
       .shadow({color: left === 0 ? gold.opacity(0.6) : Color.clear, radius: 8})
@@ -35865,9 +35943,10 @@ State(LogoView, { letters: () => 0, landed: () => false, wave: () => false, swee
 /// two other ways to play, THIS WEEK's city, and a line with his best run and his coins (the coins are the way to the shop too).
 /// Beside him, the two things that are about him: the play with him and what he wears. The corners are OPTIONS and THE MAKER.
 class MenuView extends View {
-  constructor({game, state} = {}) { super(); this.game = game; this.state = state; }
+  constructor({game, state} = {}) { super(); this.game = game; this.state = state; this.web = $web; }
 
   get body() {
+    if (this.web.laptop) return this.laptopBody;                                // (web, Round 13B: a laptop window gets its own layout; phones never come here)
     const runs = this.state.runsDone;                                           // (what is open yet: Unlocks.swift)
     return new VStack({spacing: 10}, () => [
       new Spacer(),
@@ -35942,6 +36021,126 @@ class MenuView extends View {
     .overlay({alignment: 'top'}, () => new MenuCorners({game: this.game, state: this.state}))      // OPTIONS top left, THE MAKER and SPECIAL THANKS top right (Corners.swift)
     .overlay(() => this.state.practicePick ? new PracticePicker({game: this.game, state: this.state}).transition(AnyTransition.opacity) : null)      // GAMEPLAY-10 B2
     .onAppear(() => { withAnimation(Animation.easeInOut({duration: 0.8}).repeatForever({autoreverses: true}), () => { this.pulse = true; }); });
+  }
+
+  // MARK: web, Round 13B: the menu laid out for a laptop window (landscape >= 900 px, mouse or trackpad; the kit zooms it with the window,
+  // so this is laid out in about 1280x657-720 of its own pixels). Bruce, his speech bubble and the photo boards keep the middle: the ways to
+  // play stand on the open left (under the title), his own buttons on the right, the run button and its two partners in a bar across the
+  // bottom middle, the pages as tiles under it; his best and his coins go up beside ABOUT (MenuCorners). 8 px grid, capsules for the
+  // buttons, 16/24 radius tiles and bar.
+  get laptopBody() {
+    const runs = this.state.runsDone;
+    const week = Unlocks.open(Unlocks.Feature.today, {runs: runs}), fast = Unlocks.open(Unlocks.Feature.fastMode, {runs: runs}), minis = Unlocks.open(Unlocks.Feature.miniGames, {runs: runs});
+    return new VStack({spacing: 0}, () => [
+      new Spacer(),
+      new HStack({alignment: 'bottom', spacing: 0}, () => [
+        new VStack({alignment: 'leading', spacing: 12}, () => [                     // the other ways to play
+          week ? new WeeklyChip({game: this.game, state: this.state}).webClass('br-z125').fixedSize() : null,
+          fast ? this.lapMode(T("FAST MODE"), "bolt.fill", ink, [hex(0xfff06a), hex(0xff8a1a)], Unlocks.isNew(Unlocks.Feature.fastMode, {runs: runs}), () => { Unlocks.seen(Unlocks.Feature.fastMode); this.game.startFast(); }) : null,
+          minis ? this.lapMode(T("MINI GAMES"), "gamecontroller.fill", Color.white, [hex(0xff6fae), hex(0x8a5cff)], Unlocks.isNew(Unlocks.Feature.miniGames, {runs: runs}), () => { Unlocks.seen(Unlocks.Feature.miniGames); this.game.setMiniGames(true); }) : null,
+        ]),
+        new Spacer({minLength: 16}),
+        this.lapBeside,
+      ])
+      .padding('horizontal', 32).padding('bottom', 24),
+      new HStack({alignment: 'center', spacing: 16}, () => [                        // SAME RUN · the run · PRACTICE
+        new Button({label: () =>
+          new VStack({spacing: 2}, () => [
+            new Label(T("SAME RUN"), {systemImage: "flag.checkered"}).font(Font.system({size: 17, weight: 'black', design: 'rounded'})).lineLimit(1).minimumScaleFactor(0.6),
+            new Text(Game.todaySameRun.attempts > 0 ? T("PRACTICE") : T("TODAY")).font(Font.system({size: 13, weight: 'heavy', design: 'rounded'})).opacity(0.75).lineLimit(1),
+          ])
+          .foregroundStyle(Color.white).padding('horizontal', 16).frame({width: 192, height: 60})
+          .background(Material.ultraThinMaterial, {in: new Capsule()}).overlay(new Capsule().stroke(gold.opacity(0.7), {lineWidth: 2}))
+        }, () => { this.game.startSame(); })
+        .buttonStyle(new Press()),
+        new Button({label: () =>
+          new VStack({spacing: 2}, () => [
+            new Text(T("CLICK TO RUN")).font(display(36)).lineLimit(1).minimumScaleFactor(0.5),
+            new Text(T("or press Enter")).font(Font.system({size: 13, weight: 'heavy', design: 'rounded'})).opacity(0.7).lineLimit(1).minimumScaleFactor(0.7),
+          ])
+            .foregroundStyle(ink).padding('horizontal', 24)
+            .frame({width: 400, height: 80})
+            .background(new LinearGradient({colors: [gold, accent], startPoint: 'top', endPoint: 'bottom'}), {in: new Capsule()})
+            .overlay(new Capsule().stroke(Color.white.opacity(0.6), {lineWidth: 2}))
+            .shadow({color: accent.opacity(0.6), radius: this.pulse ? 24 : 8})
+            .scaleEffect(this.pulse ? 1.03 : 0.98)
+        }, () => { this.game.start(); }),
+        new Button({label: () =>
+          new Label(T("PRACTICE"), {systemImage: "figure.run"}).font(Font.system({size: 17, weight: 'black', design: 'rounded'})).foregroundStyle(Color.white).lineLimit(1).minimumScaleFactor(0.6)
+            .padding('horizontal', 16).frame({width: 192, height: 60})
+            .background(Color.black.opacity(0.4), {in: new Capsule()}).overlay(new Capsule().stroke(Color.white.opacity(0.35), {lineWidth: 2}))
+        }, () => { Sound.shared.play(SFX.tap); this.state.practicePick = true; })
+        .buttonStyle(new Press()),
+      ]),
+      this.lapDock(runs).padding('top', BoardArrow.shows({runs: runs}) ? 64 : 16),      // (room for the arrow over RANKS)
+    ])
+    .padding('bottom', 16)
+    .webSpread()
+    .overlay({alignment: 'top'}, () => new MenuCorners({game: this.game, state: this.state}))
+    .overlay(() => this.state.practicePick ? new PracticePicker({game: this.game, state: this.state}).transition(AnyTransition.opacity) : null)
+    .onAppear(() => { withAnimation(Animation.easeInOut({duration: 0.8}).repeatForever({autoreverses: true}), () => { this.pulse = true; }); });
+  }
+  lapMode(title, icon, fg, colors, isNew, act) {
+    return new Button({label: () =>
+      new Label(title, {systemImage: icon}).font(Font.system({size: 17, weight: 'black', design: 'rounded'})).foregroundStyle(fg).lineLimit(1).minimumScaleFactor(0.6)
+        .padding('horizontal', 20).frame({width: 240, height: 52}).background(new LinearGradient({colors: colors, startPoint: 'top', endPoint: 'bottom'}), {in: new Capsule()})
+        .shadow({color: colors[1].opacity(0.5), radius: 8})
+        .overlay({alignment: 'topTrailing'}, () => isNew ? new NewBadge().webClass('br-z125').offset({x: 4, y: -8}) : null)
+    }, act)
+    .buttonStyle(new Press());
+  }
+  /// His own buttons, on the right: the play with him, and what he wears.
+  get lapBeside() {
+    const o = Outfit.from(this.state.outfit) ?? Outfit.none;
+    const pill = (icon, color, title, stroke, act) => new Button({label: () =>
+      new HStack({spacing: 10}, () => [
+        new Image({systemName: icon}).font(Font.system({size: 20, weight: 'black'})).foregroundStyle(color).frame({width: 24}),
+        new Text(title).font(Font.system({size: 16, weight: 'black', design: 'rounded'})).foregroundStyle(Color.white).lineLimit(1).minimumScaleFactor(0.7),
+      ])
+      .padding('horizontal', 20).frame({width: 240, height: 52, alignment: 'leading'})
+      .background(Material.ultraThinMaterial, {in: new Capsule()}).overlay(new Capsule().stroke(stroke, {lineWidth: 2})).shadow({color: Color.black.opacity(0.3), radius: 8})
+    }, act).buttonStyle(new Press());
+    return new VStack({alignment: 'trailing', spacing: 12}, () => [
+      !this.dressing ? pill("hand.tap.fill", Color.white, T("PLAY WITH BRUCE"), gold.opacity(0.45), () => { this.game.setTalk(true); }) : null,
+      pill(this.dressing ? "xmark" : o === Outfit.none ? "hanger" : o.symbol, o === Outfit.none || this.dressing ? Color.white : hex(o.glow), this.dressing ? T("CLOSE") : T("OUTFITS"),
+        this.dressing ? gold : gold.opacity(0.45),
+        () => { withAnimation(Animation.spring({response: 0.35, dampingFraction: 0.8}), () => { this.dressing = !this.dressing; }); Sound.shared.play(SFX.tap); }),
+      this.dressing ? new OutfitStrip({game: this.game, state: this.state}, () => { this.dressing = false; }).frame({width: 440})      // (under its button, on his right: clear of him)
+        .transition(AnyTransition.move({edge: 'trailing'}).combined({with: AnyTransition.opacity})) : null,
+    ]);
+  }
+  /// The pages as tiles, each with a readable name.
+  lapDock(runs) {
+    const state = this.state;
+    const tile = (icon, name, opts, act) => {
+      const {waiting = 0, new: new_ = false} = opts;
+      return new Button({action: act}, () =>
+        new VStack({spacing: 4}, () => [
+          new Image({systemName: icon}).font(Font.system({size: 24, weight: 'bold'})).frame({height: 26})
+            .overlay({alignment: 'topTrailing'}, () =>
+              waiting > 0 ? new Text(`${waiting}`).font(Font.system({size: 13, weight: 'black', design: 'rounded'})).foregroundStyle(ink).frame({minWidth: 22, minHeight: 22}).background(gold, {in: new Circle()}).offset({x: 16, y: -8}) : null
+            ),
+          new Text(T(name)).font(Font.system({size: 13, weight: 'black', design: 'rounded'})).tracking(0.5).lineLimit(1).minimumScaleFactor(0.7),
+        ])
+        .foregroundStyle(Color.white).frame({width: 112, height: 64})
+        .background(Color.white.opacity(0.07), {in: new RoundedRectangle({cornerRadius: 16})})
+        .contentShape(new RoundedRectangle({cornerRadius: 16}))
+        .overlay({alignment: 'top'}, () => new_ && waiting === 0 ? new NewBadge().webClass('br-z125').offset({y: -8}) : null)
+      ).buttonStyle(new Press());
+    };
+    return new HStack({spacing: 8}, () => [
+      tile("bag.fill", "SHOP", {waiting: state.photoBoxes + state.superBoxes + state.freeCityPicks + state.freeOutfitPicks + state.freeLegendaryPicks + state.freeUpgrades}, () => { this.game.setSettings(true); }),
+      tile("photo.on.rectangle.angled", "PHOTOS", {}, () => { this.game.setGallery(true); }),
+      Unlocks.open(Unlocks.Feature.today, {runs: runs}) ?
+        tile("calendar", "TODAY", {waiting: state.dailyClaimable, new: Unlocks.isNew(Unlocks.Feature.today, {runs: runs})}, () => { Unlocks.seen(Unlocks.Feature.today); this.game.setDaily(true); }) : null,
+      Unlocks.open(Unlocks.Feature.leaderboard, {runs: runs}) ?
+        tile("list.number", "RANKS", {new: Unlocks.isNew(Unlocks.Feature.leaderboard, {runs: runs}) && !BoardArrow.shows({runs: runs})}, () => { Unlocks.seen(Unlocks.Feature.leaderboard); this.game.setLeaderboard(true); })
+          .overlay({alignment: 'top'}, () => BoardArrow.shows({runs: runs}) ? new BoardArrow().webClass('br-z125').fixedSize().offset({y: -40}) : null) : null,
+      Unlocks.open(Unlocks.Feature.achievements, {runs: runs}) ?
+        tile("rosette", "AWARDS", {waiting: state.claimable, new: Unlocks.isNew(Unlocks.Feature.achievements, {runs: runs})}, () => { Unlocks.seen(Unlocks.Feature.achievements); this.game.setAchievements(true); }) : null,
+    ])
+    .padding(8)
+    .background(Material.ultraThinMaterial, {in: new RoundedRectangle({cornerRadius: 24})}).overlay(new RoundedRectangle({cornerRadius: 24}).stroke(Color.white.opacity(0.16), {lineWidth: 1}));
   }
 
   /// Beside him: the play with him (Talk.swift; a sideways swipe opens it too), and what he wears, changed right here.
@@ -36232,7 +36431,10 @@ class GameOverView extends View {
         .lineLimit(1).minimumScaleFactor(0.7).padding('horizontal', 16)
         .font(Font.system({size: 18, weight: 'heavy', design: 'rounded'})),
         new Button({label: () =>
-          new Text(T("RUN AGAIN")).font(display(28)).foregroundStyle(ink).lineLimit(1).minimumScaleFactor(0.6).frame({maxWidth: Infinity}).frame({height: 64})
+          (SwiftUIKit.laptop ? new VStack({spacing: 0}, () => [                     // (web, Round 13B: a laptop is told its key too)
+            new Text(T("RUN AGAIN")).font(display(28)).lineLimit(1).minimumScaleFactor(0.6),
+            new Text(T("or press Enter")).font(Font.system({size: 12, weight: 'heavy', design: 'rounded'})).opacity(0.7).lineLimit(1),
+          ]).foregroundStyle(ink) : new Text(T("RUN AGAIN")).font(display(28)).foregroundStyle(ink).lineLimit(1).minimumScaleFactor(0.6)).frame({maxWidth: Infinity}).frame({height: 64})
             .background(new LinearGradient({colors: [gold, accent], startPoint: 'top', endPoint: 'bottom'}), {in: new Capsule()})
         }, () => { game.start(); })
         .padding('horizontal', 40).padding('top', 14),
@@ -36504,8 +36706,9 @@ State(CountdownView, { pop: () => false });
 
 /// The two buttons, one in each top corner of the menu.
 class MenuCorners extends View {
-  constructor({game, state} = {}) { super(); this.game = game; this.state = state; }
+  constructor({game, state} = {}) { super(); this.game = game; this.state = state; this.web = $web; }
   get body() {
+    if (this.web.laptop) return this.laptopBody;
     return new HStack(() => [
       this.corner("slider.horizontal.3", () => { this.game.setOptions(true); }),      // (shown from RootView: a new language rebuilds the menu, and would close it from here)
       new Spacer(),
@@ -36513,6 +36716,39 @@ class MenuCorners extends View {
     ])
     .padding('horizontal', 18).padding('top', 4).webSpread()      // (web: in a landscape window, the window's corners)
     .sheet({isPresented: this.$about}, () => new AboutMenu$Corners().presentationDetents([PresentationDetent.height(306)]).presentationDragIndicator('visible').presentationBackground(Material.ultraThinMaterial).statusBarHidden());
+  }
+  // web, Round 13B: on a laptop the corners are labelled, and his best and his coins stand beside ABOUT (out of the menu's middle)
+  get laptopBody() {
+    const state = this.state;
+    const chip = (content) => content.font(Font.system({size: 16, weight: 'heavy', design: 'rounded'})).lineLimit(1)
+      .padding('horizontal', 16).frame({height: 48}).background(Material.ultraThinMaterial, {in: new Capsule()});
+    return new HStack({spacing: 12}, () => [
+      this.lapCorner("slider.horizontal.3", T("OPTIONS"), () => { this.game.setOptions(true); }),
+      new Spacer(),
+      chip(new Label(state.bestText, {systemImage: "trophy.fill"}).foregroundStyle(gold)).fixedSize(),
+      new Button({label: () =>
+        chip(new HStack({spacing: 8}, () => [
+          new Image({systemName: "circle.circle.fill"}).foregroundStyle(gold),
+          new Text(state.unlimited ? "∞" : formatted(state.coins)).contentTransition(ContentTransition.numericText()).foregroundStyle(Color.white),
+          new Image({systemName: "plus.circle.fill"}).foregroundStyle(gold),
+        ])).overlay(new Capsule().stroke(gold.opacity(0.4), {lineWidth: 2})).animation(Animation.easeOut, {value: state.coins})
+      }, () => { this.game.setSettings(true); })
+      .buttonStyle(new Press()).fixedSize(),
+      this.lapCorner("person.crop.circle.fill", T("ABOUT"), () => { this.about = true; }),
+    ])
+    .padding('horizontal', 24).padding('top', 16).webSpread()
+    .sheet({isPresented: this.$about}, () => new AboutMenu$Corners().presentationDetents([PresentationDetent.height(306)]).presentationDragIndicator('visible').presentationBackground(Material.ultraThinMaterial).statusBarHidden());
+  }
+  lapCorner(icon, title, act) {
+    return new Button({label: () =>
+      new HStack({spacing: 8}, () => [
+        new Image({systemName: icon}).font(Font.system({size: 18, weight: 'black'})),
+        new Text(title).font(Font.system({size: 15, weight: 'black', design: 'rounded'})).tracking(0.5).lineLimit(1),
+      ])
+      .foregroundStyle(Color.white).padding('horizontal', 18).frame({height: 48})
+      .background(Material.ultraThinMaterial, {in: new Capsule()}).overlay(new Capsule().stroke(gold.opacity(0.45), {lineWidth: 2})).shadow({color: Color.black.opacity(0.3), radius: 6})
+    }, () => { Sound.shared.play(SFX.tap); act(); })
+    .buttonStyle(new Press()).fixedSize();
   }
   corner(icon, act) {
     return new Button({label: () =>
@@ -38236,10 +38472,11 @@ class TouchPad extends UIViewRepresentable {
 TouchPad.Pad = class Pad extends UIView {
   down = null; move = null; up = null;
   first = null;
+  at(t) { const p = t.location({in: this}), z = $swK(this.$el); return z === 1 ? p : CGPoint(p.x / z, p.y / z); }      // (web: window pixels → the laptop-zoomed picture's own)
   touchesBegan(touches, event) {
-    for (const t of touches) { if (this.first == null) { this.first = t; } this.down?.(t.location({in: this})); }
+    for (const t of touches) { if (this.first == null) { this.first = t; } this.down?.(this.at(t)); }
   }
-  touchesMoved(touches, event) { const f = this.first; if (f != null && touches.contains(f)) { this.move?.(f.location({in: this})); } }
+  touchesMoved(touches, event) { const f = this.first; if (f != null && touches.contains(f)) { this.move?.(this.at(f)); } }
   touchesEnded(touches, event) { this.lift(touches); }
   touchesCancelled(touches, event) { this.lift(touches); }
   lift(touches) { const f = this.first; if (f != null && touches.contains(f)) { this.first = null; this.up?.(); } }
@@ -39090,9 +39327,9 @@ class ProfileCard extends View {
         ]),
         new Spacer({minLength: 0}),
         new Button({label: () =>
-          new Text(T("CHOOSE")).font(Font.system({size: 12, weight: 'black', design: 'rounded'})).foregroundStyle(ink).padding('horizontal', 12).frame({height: 32}).background(gold, {in: new Capsule()})
+          new Text(T("CHOOSE")).font(Font.system({size: 12, weight: 'black', design: 'rounded'})).foregroundStyle(ink).lineLimit(1).padding('horizontal', 12).frame({height: 32}).background(gold, {in: new Capsule()})
         }, () => { this.leave(); this.game.setGallery(true); })
-        .buttonStyle(new Press()),
+        .buttonStyle(new Press()).fixedSize(),      // (its own width: the caption beside it wraps instead of this, CH/OO/SE)
       ]),
       new Rectangle().fill(Color.white.opacity(0.12)).frame({height: 1}),
       new HStack({spacing: 14}, () => [                                           // his name, on the world leaderboard (WorldBoard.swift)
@@ -39422,8 +39659,10 @@ const $WEB_APP_URL = 'https://apps.apple.com/app/id6827835863';
 class WebUI extends ObservableObject {
   constructor() {
     super();
-    published(this, { tour: false, page: 0, controls: false, quality: WebUI.readQuality(), full: false, save: false, saveText: '', saveState: {} });      // save*: Save.ui.js
+    published(this, { laptop: false, tour: false, page: 0, controls: false, quality: WebUI.readQuality(), full: false, save: false, saveText: '', saveState: {} });      // save*: Save.ui.js
     if (typeof document !== 'undefined') document.addEventListener('fullscreenchange', () => { this.full = !!document.fullscreenElement; });
+    $swZoomSync(); this.laptop = SwiftUIKit.laptop;                            // Round 13B: a laptop window (the kit's zoom rule): the menu's laptop layout
+    $swZoomSync.on.add(l => { this.laptop = l; });
   }
   static readQuality() { const q = UserDefaults.standard.string({forKey: 'webQuality'}); return ['auto', 'high', 'balanced', 'saver'].includes(q) ? q : 'auto'; }
   /// A touch screen with no mouse or trackpad (a phone, a tablet): swipes, not keys.
@@ -41137,6 +41376,9 @@ const $WEB_LOC = [
   ["Join the world leaderboard in the iPhone app.", ["在 iPhone 版里加入全球排行榜。", "世界ランキングへの参加は iPhone アプリから。", "세계 순위표에는 iPhone 앱에서 참가할 수 있어요.", "Únete a la clasificación mundial en la app de iPhone."]],
   ["Your name and profile photo stay on this device. Join the world leaderboard in the iPhone app.", ["你的名字和头像只保存在这台设备上。在 iPhone 版里加入全球排行榜。", "名前とプロフィール写真はこの端末にだけ保存されます。世界ランキングへの参加は iPhone アプリから。", "이름과 프로필 사진은 이 기기에만 저장돼요. 세계 순위표에는 iPhone 앱에서 참가할 수 있어요.", "Tu nombre y tu foto de perfil se quedan en este dispositivo. Únete a la clasificación mundial en la app de iPhone."]],
   ["Your name and profile photo stay on this device. The world leaderboard is in the iPhone app for now.", ["你的名字和头像只保存在这台设备上。全球排行榜目前只在 iPhone 版里。", "名前とプロフィール写真はこの端末にだけ保存されます。世界ランキングは今のところ iPhone アプリだけです。", "이름과 프로필 사진은 이 기기에만 저장돼요. 세계 순위표는 지금은 iPhone 앱에만 있어요.", "Tu nombre y tu foto de perfil se quedan en este dispositivo. Por ahora, la clasificación mundial está en la app de iPhone."]],
+  // Round 13B: the laptop menu's run button and the results' RUN AGAIN name the key
+  ["CLICK TO RUN", ["点击开跑", "クリックでスタート", "클릭해서 달리기", "CLIC PARA CORRER"]],
+  ["or press Enter", ["或按 Enter 键", "または Enter キー", "또는 Enter 키", "o pulsa Enter"]],
 ];
 { const t = Loc.table; for (const [k, v] of $WEB_LOC) if (!t.has(k)) t.set(k, v); }
 // Weekly.swift (SwiftUI views, lines 41-77, 80-95, 118-129) → JS (Bruce Run web port)
