@@ -2049,7 +2049,8 @@ class CMMotionManager {
 }
 CMMotionManager.$virtual = null; CMMotionManager.$sensor = null; CMMotionManager.$listening = false;
 
-// MARK: CloudKit (no iCloud account on the web: the world board finds itself unavailable; nothing is ever sent)
+// MARK: CloudKit (web: the app's public database READ over CloudKit Web Services' REST API with a read-only API token; no iCloud account,
+// so writes, the private database and the user's record keep failing; the world board reads, nothing is ever sent)
 
 class CKError extends Error {
   constructor(code, o = {}) { super(`CKError ${code}`); this.code = code; this.userInfo = o.userInfo ?? new Map(); this.name = 'CKError'; }
@@ -2058,27 +2059,94 @@ class CKError extends Error {
 CKError.Code = Object.freeze(Object.fromEntries(['internalError', 'partialFailure', 'networkUnavailable', 'networkFailure', 'badContainer', 'serviceUnavailable',
   'requestRateLimited', 'missingEntitlement', 'notAuthenticated', 'permissionFailure', 'unknownItem', 'invalidArguments', 'serverRecordChanged',
   'zoneBusy', 'operationCancelled', 'quotaExceeded', 'accountTemporarilyUnavailable'].map(c => [c, c])));
-// no CloudKit on the web: every call fails as an unconfigured container, so the game shows its "isn't open yet" state (notAuthenticated would ask to sign in to iCloud in the phone's Settings)
+// what cannot be done on the web (writes, the private database, the user's record): fails as an unconfigured container
 const $ckNo = () => Promise.reject(new CKError('badContainer'));
+/** The REST side: container → API token (Production, allowed origin https://brucesweater.github.io only; public by design, read-only use). */
+const $CK = {
+  tokens: { 'iCloud.com.brucegao.brucerun': '0afde589803453c99e86c61de083bcbb05ea127f0351c000ad90998151fd13a1' },
+  base: 'https://api.apple-cloudkit.com/database/1/',
+  /** `?worldMock=1` (testing, on a local host only): recorded REST answers from work/r12/mock/ (the API refuses any origin but the site's);
+   *  `?worldMock=offline` a failed fetch, `?worldMock=refused` the API's 401. */
+  mock() {
+    try { const h = globalThis.location?.hostname; if (h !== 'localhost' && h !== '127.0.0.1') return null; return new globalThis.URLSearchParams(globalThis.location.search).get('worldMock'); } catch { return null; }
+  },
+  async post(container, path, body) {
+    const token = $CK.tokens[container]; if (token == null) throw new CKError('badContainer');
+    const mock = $CK.mock();
+    let res;
+    try {
+      if (mock === 'offline') throw new TypeError('Failed to fetch (worldMock=offline)');
+      if (mock === 'refused') res = new globalThis.Response('{"serverErrorCode":"AUTHENTICATION_FAILED","reason":"worldMock=refused"}', { status: 401 });
+      else if (mock != null) {      // a file per query: <sort field>[-<page>].json, "rank.json" for a count (no fields asked for); the marker names the next file
+        const f = body.continuationMarker ?? (body.desiredKeys?.length === 0 ? 'rank' : body.query?.sortBy?.[0]?.fieldName ?? 'none');
+        await new Promise(r => setTimeout(r, 300));
+        res = await globalThis.fetch(`/work/r12/mock/${f}.json`, { cache: 'no-store' });
+      } else {
+        res = await globalThis.fetch(`${$CK.base}${container}/production/${path}?ckAPIToken=${token}`,
+          { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'text/plain' }, cache: 'no-store', credentials: 'omit' });      // (text/plain: a simple request, no preflight)
+      }
+    } catch (e) { console.warn('CloudKit: no connection', e?.message ?? e); throw new CKError('networkUnavailable'); }
+    let j = null; try { j = await res.json(); } catch { j = null; }
+    if (!res.ok || j == null || j.serverErrorCode) {
+      const s = j?.serverErrorCode, code = res.status === 503 || s === 'TRY_AGAIN_LATER' ? 'serviceUnavailable' : res.status === 429 || s === 'THROTTLED' ? 'requestRateLimited'
+        : s === 'NOT_FOUND' || s === 'UNKNOWN_ITEM' ? 'unknownItem' : s === 'ZONE_BUSY' ? 'zoneBusy' : res.status >= 500 ? 'serviceUnavailable' : 'badContainer';
+      console.warn(`CloudKit: ${res.status} ${s ?? ''} ${j?.reason ?? ''}`.trim());
+      throw new CKError(code);
+    }
+    return j;
+  },
+  /** NSPredicate → filterBy: the subset the game uses ("a == b", "%K > %@" joined by AND; %K and %@ take the arguments in turn). */
+  filters(p) {
+    if (p == null || p.predicateFormat === '' || p.predicateFormat === 'TRUEPREDICATE') return [];
+    const args = [...p.$args], ops = { '==': 'EQUALS', '=': 'EQUALS', '!=': 'NOT_EQUALS', '>': 'GREATER_THAN', '>=': 'GREATER_THAN_OR_EQUALS', '<': 'LESS_THAN', '<=': 'LESS_THAN_OR_EQUALS' };
+    const term = t => t === '%K' || t === '%@' ? args.shift() : /^-?\d+(\.\d+)?$/.test(t) ? Number(t) : t.replace(/^["']|["']$/g, '');
+    return p.predicateFormat.split(/\s+AND\s+/i).map(c => {
+      const m = /^\s*(\S+)\s*(==|=|!=|>=|<=|>|<)\s*(\S+)\s*$/.exec(c); if (!m) throw new CKError('invalidArguments');
+      const field = term(m[1]), v = term(m[3]);
+      return { fieldName: String(field), comparator: ops[m[2]], fieldValue: { value: v instanceof Date ? v.getTime() : v } };
+    });
+  },
+  value(f) { return f == null ? null : f.type === 'TIMESTAMP' ? new Date(f.value) : f.value; },
+};
 class CKContainer {
   constructor(o = {}) { checkKeys(o, ['identifier'], 'CKContainer'); this.containerIdentifier = o.identifier ?? null; Object.freeze(this); }
   static default() { return new CKContainer(); }
-  get publicCloudDatabase() { return CKDatabase.$public; }
-  get privateCloudDatabase() { return CKDatabase.$private; }
+  get publicCloudDatabase() { return new CKDatabase('public', this.containerIdentifier); }
+  get privateCloudDatabase() { return new CKDatabase('private', this.containerIdentifier); }
   /** → 'noAccount' (CKAccountStatus as a string) */
   async accountStatus() { return 'noAccount'; }
   userRecordID() { return $ckNo(); }
 }
 class CKDatabase {
-  constructor(scope) { this.databaseScope = scope; Object.freeze(this); }
+  constructor(scope, container = null) { this.databaseScope = scope; this.$container = container; Object.freeze(this); }
   record(o) { return $ckNo(); }
-  records(o) { return $ckNo(); }
+  /** records({matching: CKQuery, desiredKeys, resultsLimit}) / records({continuingMatchFrom: cursor, desiredKeys, resultsLimit})
+   *  → [[[CKRecord.ID, Result.success(CKRecord)]...], CKQueryOperation.Cursor or null]. Public database only (read). */
+  async records(o) {
+    checkKeys(o, ['matching', 'continuingMatchFrom', 'inZoneWith', 'desiredKeys', 'resultsLimit'], 'CKDatabase.records');
+    if (this.databaseScope !== 'public' || this.$container == null) throw new CKError('badContainer');
+    const from = o.continuingMatchFrom ?? null, q = from?.$query ?? o.matching;
+    const body = {
+      query: { recordType: q.recordType, filterBy: $CK.filters(q.predicate), sortBy: q.sortDescriptors.map(s => ({ fieldName: s.key, ascending: s.ascending })) },
+      resultsLimit: o.resultsLimit > 0 ? Math.min(o.resultsLimit, 200) : 200,      // (maximumResults: the API's own cap per request)
+    };
+    if (o.desiredKeys != null) body.desiredKeys = o.desiredKeys;
+    if (from != null) body.continuationMarker = from.$marker;
+    const j = await $CK.post(this.$container, 'public/records/query', body);
+    const out = (j.records ?? []).map(r => {
+      const id = new CKRecord.ID({ recordName: r.recordName });
+      if (r.serverErrorCode) return [id, Result.failure(new CKError('unknownItem'))];
+      const rec = new CKRecord({ recordType: r.recordType ?? q.recordType, recordID: id });
+      for (const [k, f] of Object.entries(r.fields ?? {})) rec.setSubscript(k, $CK.value(f));
+      return [id, Result.success(rec)];
+    });
+    return [out, j.continuationMarker ? new CKQueryOperation.Cursor(q, j.continuationMarker) : null];
+  }
   modifyRecords(o) { return $ckNo(); }
   save(r) { return $ckNo(); }
   deleteRecord(o) { return $ckNo(); }
   add(op) {}
 }
-CKDatabase.$public = new CKDatabase('public'); CKDatabase.$private = new CKDatabase('private');
 class CKRecord {
   constructor(o) { checkKeys(o, ['recordType', 'recordID'], 'CKRecord'); this.recordType = o.recordType; this.recordID = o.recordID ?? new CKRecord.ID({ recordName: globalThis.crypto?.randomUUID?.() ?? String(Math.random()).slice(2) }); this.$values = new Map(); Object.freeze(this); }
   subscript(k) { return this.$values.get(k) ?? null; }
@@ -2089,7 +2157,7 @@ class CKRecord {
 }
 CKRecord.ID = class ID { constructor(o) { checkKeys(o, ['recordName', 'zoneID'], 'CKRecord.ID'); this.recordName = o.recordName; this.zoneID = o.zoneID ?? null; Object.freeze(this); } equals(o) { return o instanceof CKRecord.ID && o.recordName === this.recordName; } };
 class CKQuery { constructor(o) { checkKeys(o, ['recordType', 'predicate'], 'CKQuery'); this.recordType = o.recordType; this.predicate = o.predicate; this.sortDescriptors = []; Object.seal(this); } }
-const CKQueryOperation = { maximumResults: 0, Cursor: class Cursor {} };
+const CKQueryOperation = { maximumResults: 0, Cursor: class Cursor { constructor(query = null, marker = null) { this.$query = query; this.$marker = marker; Object.freeze(this); } } };      // (a cursor: the query it goes on and the API's continuationMarker)
 /** NSPredicate(format: f, args...) → new NSPredicate(...args, {format: f}) or new NSPredicate({format: f}, ...args): kept, never evaluated. */
 class NSPredicate { constructor(...a) { const o = a.find(x => x && typeof x === 'object' && 'format' in x) ?? {}; this.predicateFormat = o.format ?? ''; this.$args = a.filter(x => x !== o); Object.freeze(this); } }
 class NSSortDescriptor { constructor(o) { checkKeys(o, ['key', 'ascending'], 'NSSortDescriptor'); this.key = o.key; this.ascending = o.ascending ?? true; Object.freeze(this); } }
@@ -34671,8 +34739,8 @@ extend(Art, class {
   }
 });
 // WorldBoard.swift lines 12-201 → JS (Bruce Run web port)
-// The worldwide leaderboard: every player's best in the app's CloudKit public database. On the web there is no iCloud: the
-// compat CloudKit stand-ins report no account, so the board says so and his own runs are still shown.
+// The worldwide leaderboard: every player's best in the app's CloudKit public database. On the web (Round 12) the board is READ over
+// CloudKit Web Services (src/compat/20-foundation.js $CK); there is no iCloud account, so nothing is sent, reported or deleted.
 
 class WorldBoard {
   static containerID = "iCloud.com.brucegao.brucerun";
@@ -36592,7 +36660,7 @@ class OptionsPage extends View {
         new Image({systemName: "globe.americas.fill"}).font(Font.system({size: 22, weight: 'bold'})).foregroundStyle(gold).frame({width: 34}),
         new VStack({alignment: 'leading', spacing: 2}, () => [
           new Text(T("WORLD LEADERBOARD")).font(Font.system({size: 13, weight: 'black', design: 'rounded'})).tracking(2).foregroundStyle(Color.white),
-          new Text(T("The world leaderboard is in the iPhone app for now.")).font(Font.system({size: 11, weight: 'semibold', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.65)).fixedSize({horizontal: false, vertical: true}),      // (web, Round 10B: no iCloud here; was the on/off switch for the board)
+          new Text(T("Join the world leaderboard in the iPhone app.")).font(Font.system({size: 11, weight: 'semibold', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.65)).fixedSize({horizontal: false, vertical: true}),      // (web, Round 10B: no iCloud here; was the on/off switch for the board. Round 12: the board is read on the web, joining is in the app)
         ]),
         new Spacer({minLength: 0}),
         new HStack({spacing: 4}, () => [new Image({systemName: "iphone"}), new Text(T("IPHONE APP"))]).font(Font.system({size: 11, weight: 'black', design: 'rounded'})).foregroundStyle(ink).lineLimit(1)
@@ -37803,8 +37871,9 @@ class LeaderboardView extends View {
 
   worldList(result, {mine}) {
     return [
-      // (web, Round 10B: there is no iCloud here, so no world board to join: one row says where it is, with the iPhone app's link)
-      this.notice("iphone", T("The world leaderboard is in the iPhone app for now."), {button: T("IPHONE APP")}, () => { Sound.shared.play(SFX.tap); Environment.openURL(URL.make({string: $WEB_APP_URL})); }),
+      // (web: the board is READ from the app's CloudKit public database (Round 12); there is no iCloud account here, so nothing is sent:
+      //  in place of the app's "Set your name to join" / "Sign in to iCloud" rows, one row says how to join, with the iPhone app's link)
+      this.notice("iphone", T("Join the world leaderboard in the iPhone app."), {button: T("IPHONE APP")}, () => { Sound.shared.play(SFX.tap); Environment.openURL(URL.make({string: $WEB_APP_URL})); }),
       (() => {
         if (result == null) {
           return new HStack({spacing: 10}, () => [new ProgressView().tint(Color.white), new Text(T("Loading the world…"))])
@@ -37814,7 +37883,9 @@ class LeaderboardView extends View {
           case 'failure': {
             const p = result._0;
             return [
-              // (web: the row above already says the world board is in the iPhone app; no "sign in to iCloud" / "isn't open yet" / TRY AGAIN)
+              this.notice(p === WorldBoard.Problem.noAccount ? "icloud.slash" : p === WorldBoard.Problem.offline ? "wifi.slash" : "hammer.fill",
+                T(p === WorldBoard.Problem.noAccount ? "Sign in to iCloud (in the phone's Settings) to join the world leaderboard." : p === WorldBoard.Problem.offline ? "Can't reach the world leaderboard right now." : "The world leaderboard isn't open yet."),
+                {button: T("TRY AGAIN")}, () => { this.found = new Map(); Task(async () => { await this.load({force: true}); }); }),
               !mine.isEmpty
                 ? [
                   new Text(T("YOUR RUNS ON THIS PHONE")).font(Font.system({size: 12, weight: 'black', design: 'rounded'})).tracking(2).foregroundStyle(Color.white.opacity(0.6)).padding('top', 10),
@@ -37919,7 +37990,7 @@ class LeaderboardView extends View {
     .background(e.me ? new AnyShapeStyle(gold.opacity(0.16)) : new AnyShapeStyle(Color.white.opacity((rank ?? 99) <= 3 ? 0.12 : 0.06)), {in: new RoundedRectangle({cornerRadius: 16})})
     .overlay(new RoundedRectangle({cornerRadius: 16}).stroke(e.me ? gold : (medal?.opacity(0.7) ?? Color.white.opacity(0.08)), {lineWidth: e.me || (rank ?? 99) <= 3 ? 1.5 : 1}))
     .contextMenu(() =>                                                     // a rude name can be reported (and is hidden here at once)
-      !e.me
+      !e.me && false                                                       // (web: read-only, no reports sent from here)
         ? new Button({role: 'destructive', label: () => new Label(T("Report this name"), {systemImage: "flag.fill"})}, () => {
           WorldBoard.report(e.id);
           for (const b of Leaderboard.Board.allCases) {
@@ -41062,6 +41133,9 @@ const $WEB_LOC = [
   // Round 10B: the world leaderboard is not on the web (no iCloud): the ranks page, the OPTIONS row and the name prompt say where it is
   ["The world leaderboard is in the iPhone app for now.", ["全球排行榜目前只在 iPhone 版里。", "世界ランキングは今のところ iPhone アプリだけです。", "세계 순위표는 지금은 iPhone 앱에만 있어요.", "Por ahora, la clasificación mundial está en la app de iPhone."]],
   ["IPHONE APP", ["iPhone 版", "iPhone アプリ", "iPhone 앱", "APP DE IPHONE"]],
+  // Round 12: the world board is read on the web (the app's CloudKit public database); joining it is in the iPhone app
+  ["Join the world leaderboard in the iPhone app.", ["在 iPhone 版里加入全球排行榜。", "世界ランキングへの参加は iPhone アプリから。", "세계 순위표에는 iPhone 앱에서 참가할 수 있어요.", "Únete a la clasificación mundial en la app de iPhone."]],
+  ["Your name and profile photo stay on this device. Join the world leaderboard in the iPhone app.", ["你的名字和头像只保存在这台设备上。在 iPhone 版里加入全球排行榜。", "名前とプロフィール写真はこの端末にだけ保存されます。世界ランキングへの参加は iPhone アプリから。", "이름과 프로필 사진은 이 기기에만 저장돼요. 세계 순위표에는 iPhone 앱에서 참가할 수 있어요.", "Tu nombre y tu foto de perfil se quedan en este dispositivo. Únete a la clasificación mundial en la app de iPhone."]],
   ["Your name and profile photo stay on this device. The world leaderboard is in the iPhone app for now.", ["你的名字和头像只保存在这台设备上。全球排行榜目前只在 iPhone 版里。", "名前とプロフィール写真はこの端末にだけ保存されます。世界ランキングは今のところ iPhone アプリだけです。", "이름과 프로필 사진은 이 기기에만 저장돼요. 세계 순위표는 지금은 iPhone 앱에만 있어요.", "Tu nombre y tu foto de perfil se quedan en este dispositivo. Por ahora, la clasificación mundial está en la app de iPhone."]],
 ];
 { const t = Loc.table; for (const [k, v] of $WEB_LOC) if (!t.has(k)) t.set(k, v); }
@@ -41293,7 +41367,7 @@ class NamePrompt extends View {
       Color.black.opacity(0.72).ignoresSafeArea(),
       new VStack({spacing: 16}, () => [
         new Text(T("WHAT'S YOUR NAME?")).font(display(30)).foregroundStyle(Color.white).lineLimit(1).minimumScaleFactor(0.6),
-        new Text(T("Your name and profile photo stay on this device. The world leaderboard is in the iPhone app for now.")).font(Font.system({size: 14, weight: 'semibold', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.75)).multilineTextAlignment('center').fixedSize({horizontal: false, vertical: true}),
+        new Text(T("Your name and profile photo stay on this device. Join the world leaderboard in the iPhone app.")).font(Font.system({size: 14, weight: 'semibold', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.75)).multilineTextAlignment('center').fixedSize({horizontal: false, vertical: true}),
         new ProfileBadge({image: this.photo, size: 92}),
         new TextField("", {text: this.$text, prompt: new Text(T("Your name")).foregroundStyle(Color.gray.opacity(0.7))}).focused(this.$typing).font(Font.system({size: 22, weight: 'heavy', design: 'rounded'})).multilineTextAlignment('center')
           .foregroundStyle(ink).padding('vertical', 12).background(Color.white, {in: new RoundedRectangle({cornerRadius: 14})}).submitLabel('done')
