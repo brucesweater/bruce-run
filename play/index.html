@@ -11,7 +11,7 @@
 <script type="importmap">{"imports": {"three": "./vendor/three/three.module.min.js", "three/addons/": "./vendor/three/addons/", "htm/preact": "./vendor/htm-preact.module.js"}}</script>
 <link rel="modulepreload" href="./vendor/three/three.module.min.js">
 <link rel="modulepreload" href="./vendor/htm-preact.module.js">
-<link rel="stylesheet" href="./style.css">
+<link rel="stylesheet" href="./style.css?v=51ecd3492ac5">
 </head>
 <body>
 <div id="app" aria-live="polite"></div>
@@ -32,6 +32,7 @@
     </ul>
     <p class="start-note" id="start-note"></p>
     <p class="start-app"><a href="https://apps.apple.com/app/id6827835863" target="_blank" rel="noopener" data-l="Get Bruce Run on the iPhone">Get Bruce Run on the iPhone</a></p>
+    <p class="start-ver" id="start-ver">v 2026-12-06 14:31 · 51ecd3492ac5</p>
   </div>
 </div>
 <div id="turn" aria-hidden="true"><div class="turn-col"><div class="turn-phone"></div><p data-l="Turn your phone upright to play">Turn your phone upright to play</p></div></div>
@@ -75,7 +76,23 @@
   }
 })();
 </script>
+<script>
+// The page checks that it is the newest build: version.json is asked for past every cache; if it names another build, this copy is
+// stale (an old tab, a browser or worker cache): the caches and the worker are dropped and the page loads again, once per build.
+(function () {
+  var mine = "51ecd3492ac5"; window.BR_BUILD = mine;
+  if (mine.indexOf("__") === 0 || !window.fetch || /^(localhost|127\.0\.0\.1)$/.test(location.hostname)) return;
+  fetch("./version.json?t=" + Date.now(), { cache: "no-store" }).then(function (r) { return r.ok ? r.json() : null; }).then(function (j) {
+    if (!j || !j.build || j.build === mine) return;
+    try { if (sessionStorage.getItem("br.reloadedFor") === j.build) return; sessionStorage.setItem("br.reloadedFor", j.build); } catch (e) { return; }
+    var jobs = [];
+    try { if (navigator.serviceWorker) jobs.push(navigator.serviceWorker.getRegistrations().then(function (rs) { return Promise.all(rs.map(function (r) { return r.unregister(); })); })); } catch (e) {}
+    try { if (window.caches) jobs.push(caches.keys().then(function (ks) { return Promise.all(ks.map(function (k) { return caches.delete(k); })); })); } catch (e) {}
+    Promise.all(jobs).catch(function () {}).then(function () { location.replace(location.pathname + "?v=" + j.build + location.hash); });
+  }).catch(function () {});
+})();
+</script>
 <noscript><p class="nojs">Bruce Run needs JavaScript turned on.</p></noscript>
-<script type="module" src="./game.js"></script>
+<script type="module" src="./game.js?v=51ecd3492ac5"></script>
 </body>
 </html>
