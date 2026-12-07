@@ -12,7 +12,7 @@
 <link rel="modulepreload" href="./vendor/three/three.module.min.js">
 <link rel="modulepreload" href="./vendor/htm-preact.module.js">
 <link rel="preload" as="image" href="./start-bg.webp" type="image/webp">
-<link rel="stylesheet" href="./style.css?v=2660abfec4b2">
+<link rel="stylesheet" href="./style.css?v=0fcaff2dd9e8">
 </head>
 <body>
 <div id="app" aria-live="polite"></div>
@@ -32,8 +32,8 @@
       <li class="t" data-l="Swipe up or tap to jump, swipe down to slide">Swipe up or tap to jump, swipe down to slide</li>
     </ul>
     <p class="start-note" id="start-note"></p>
-    <p class="start-app"><a href="https://apps.apple.com/app/id6827835863" target="_blank" rel="noopener" data-l="Get Bruce Run on the iPhone">Get Bruce Run on the iPhone</a></p>
-    <p class="start-ver" id="start-ver">v 2026-12-06 21:45 · 2660abfec4b2</p>
+    <p class="start-app"><a href="https://apps.apple.com/app/id6827835863" target="_blank" rel="noopener" data-l="Get Bruce Run on the iPhone">Get Bruce Run on the iPhone</a> · <a href="https://onyx-payment-888.notion.site/Bruce-Run-Privacy-Policy-407b68ad1a0f81338aefdccf8c0f4f49" target="_blank" rel="noopener" data-l="Privacy">Privacy</a></p>
+    <p class="start-ver" id="start-ver">v 2026-12-06 22:12 · 0fcaff2dd9e8</p>
   </div>
 </div>
 <div id="turn" aria-hidden="true"><div class="turn-col"><div class="turn-phone"></div><p data-l="Turn your phone upright to play">Turn your phone upright to play</p></div></div>
@@ -57,6 +57,7 @@
     "Swipe left or right to change lane": ["左右滑动换道", "左右スワイプでレーン変更", "좌우로 스와이프해 차선 변경", "Desliza a los lados para cambiar de carril"],
     "Swipe up or tap to jump, swipe down to slide": ["上滑或点一下跳，下滑滑铲", "上スワイプかタップでジャンプ、下スワイプでスライド", "위로 스와이프나 탭으로 점프, 아래로 슬라이드", "Desliza arriba o toca para saltar, abajo para barrerte"],
     "Get Bruce Run on the iPhone": ["下载 iPhone 版 Bruce Run", "iPhone 版 Bruce Run を入手", "iPhone용 Bruce Run 받기", "Consigue Bruce Run para iPhone"],
+    "Privacy": ["隐私", "プライバシー", "개인정보", "Privacidad"],
     "Turn your phone upright to play": ["把手机竖过来再玩", "スマホを縦にして遊んでね", "폰을 세로로 돌려서 플레이해", "Pon el móvil en vertical para jugar"],
     "This browser can't show the 3D game (WebGL 2 is turned off or not supported).": ["这个浏览器显示不了 3D 游戏（WebGL 2 被关闭或不支持）。", "このブラウザでは 3D ゲームを表示できない（WebGL 2 がオフか非対応）。", "이 브라우저는 3D 게임을 보여 줄 수 없어 (WebGL 2가 꺼져 있거나 지원 안 됨).", "Este navegador no puede mostrar el juego 3D (WebGL 2 está desactivado o no es compatible)."],
     "Could not load the game files. Check the connection, then reload the page.": ["游戏文件加载失败。检查一下网络，再刷新页面。", "ゲームのファイルを読み込めなかった。接続を確かめて、ページを再読み込みして。", "게임 파일을 불러오지 못했어. 연결을 확인하고 페이지를 새로고침해.", "No se pudieron cargar los archivos. Revisa la conexión y recarga la página."],
@@ -81,7 +82,7 @@
 // The page checks that it is the newest build: version.json is asked for past every cache; if it names another build, this copy is
 // stale (an old tab, a browser or worker cache): the caches and the worker are dropped and the page loads again, once per build.
 (function () {
-  var mine = "2660abfec4b2"; window.BR_BUILD = mine;
+  var mine = "0fcaff2dd9e8"; window.BR_BUILD = mine;
   if (mine.indexOf("__") === 0 || !window.fetch || /^(localhost|127\.0\.0\.1)$/.test(location.hostname)) return;
   fetch("./version.json?t=" + Date.now(), { cache: "no-store" }).then(function (r) { return r.ok ? r.json() : null; }).then(function (j) {
     if (!j || !j.build || j.build === mine) return;
@@ -94,6 +95,6 @@
 })();
 </script>
 <noscript><p class="nojs">Bruce Run needs JavaScript turned on.</p></noscript>
-<script type="module" src="./game.js?v=2660abfec4b2"></script>
+<script type="module" src="./game.js?v=0fcaff2dd9e8"></script>
 </body>
 </html>
