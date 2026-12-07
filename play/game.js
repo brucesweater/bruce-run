@@ -1438,7 +1438,7 @@ const DispatchTime = { now: () => CACurrentMediaTime(), distantFuture: Infinity 
 class DispatchQueue {
   constructor(o = {}) { checkKeys(o, ['label', 'qos', 'attributes', 'target'], 'DispatchQueue'); this.label = o.label ?? ''; Object.freeze(this); }
   /** async(fn): later on the one thread (after the current turn). */
-  async(fn) { if (typeof fn !== 'function') fn = fn?.execute; $later(fn); }
+  async(fn) { if (typeof fn !== 'function') fn = fn?.execute; if (this === DispatchQueue.$global && typeof fn === 'function') { $bgSlot(fn); return; } $later(fn); }      // (web: the background queue's work waits its turn in the one paced queue, see $bgSlot)
   /** asyncAfter(seconds, fn) (from `.now() + seconds`), or asyncAfter({deadline: DispatchTime.now() + s}, fn). */
   asyncAfter(t, fn) {
     if (typeof fn !== 'function' && typeof t === 'object' && t?.execute) [t, fn] = [t, t.execute];
@@ -1464,10 +1464,29 @@ const $bgSteps = (steps, done, budget = 6) => {
   };
   $bgSlot(slot);
 };
-const $bgSlot = fn => {
-  if (typeof requestAnimationFrame !== 'function' || (typeof document !== 'undefined' && document.hidden)) { setTimeout(fn, 0); return; }
-  requestAnimationFrame(() => setTimeout(fn, 0));      // (after this frame's drawing: the slot does not delay it)
+// (2026-12-07, his word: "the website is too laggy") ONE queue for all of it. Before, every $bgSteps chain took its own slot after
+// each frame and everything sent to DispatchQueue.global() ran at once in one task, so around a city door several heavy pieces (the
+// next city's scenery, the door's pictures, a skyline) landed between the same two frames: stalls of 0.4-1.0 s at Chromebook speed.
+// Now they share one pump: after each drawn frame it runs queued jobs until `$BG_BUDGET` ms are used, so at most one heavy piece
+// falls between two frames. If no frame comes (a hidden tab), a timer keeps the queue moving.
+const $BG_BUDGET = 6;
+const $bgQ = [];
+let $bgTicket = 0, $bgWaiting = false;
+const $bgPump = ticket => {
+  if (ticket !== $bgTicket) return;      // (the other of the two wake-ups already ran this turn)
+  $bgTicket++; $bgWaiting = false;
+  const t0 = performance.now();
+  while ($bgQ.length) { const fn = $bgQ.shift(); try { fn(); } catch (e) { console.error(e); } if (performance.now() - t0 > $BG_BUDGET) break; }
+  if ($bgQ.length) $bgKick();
 };
+const $bgKick = () => {
+  if ($bgWaiting) return; $bgWaiting = true;
+  const ticket = $bgTicket;
+  if (typeof requestAnimationFrame !== 'function' || (typeof document !== 'undefined' && document.hidden)) { setTimeout(() => $bgPump(ticket), 0); return; }
+  requestAnimationFrame(() => setTimeout(() => $bgPump(ticket), 0));      // (after this frame's drawing: the work does not delay it)
+  setTimeout(() => $bgPump(ticket), 300);                                  // (no frame came: never left waiting)
+};
+const $bgSlot = fn => { $bgQ.push(fn); $bgKick(); };
 
 /** A semaphore on one thread: wait() cannot block, so it succeeds when a signal is waiting and otherwise reports 'timedOut'. */
 class DispatchSemaphore {
