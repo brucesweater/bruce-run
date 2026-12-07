@@ -10999,7 +10999,7 @@ statics(Achievement, { all: () => {
   const owns = x => x instanceof Outfit ? has(Shop.ownsOutfit(x.rawValue) && x !== Outfit.none) : has(Shop.ownsCity(x.rawValue));
   const been = realm => has(Records.seen(Stat.realms).contains(realm));      // 1 Heaven, 2 Hell, 3 his own world (Game.setRealm)
   // the reward grows with how hard it is (a city 3000, a legendary set 5000, Galaxy 20000)
-  return [
+  const all = [
     // small ones, for the first few runs
     new Achievement({id: "first", title: "FIRST RUN", detail: "Play your first run", icon: "flag.checkered", goal: 1, reward: 20, progress: stat(Stat.runs)}),
     new Achievement({id: "coins100", title: "SNACK MONEY", detail: "Collect 100 coins in all", icon: "takeoutbag.and.cup.and.straw.fill", goal: 100, reward: 30, progress: stat(Stat.totalCoins)}),
@@ -11056,6 +11056,7 @@ statics(Achievement, { all: () => {
                      progress: () => Outfit.collectable.filter(o => Shop.ownsOutfit(o.rawValue)).count}),
     new Achievement({id: "home", title: "WAY TO HOME", detail: "A secret code, typed in the Shop (REDEEM CODE)", icon: "house.fill", goal: 1, reward: 888, progress: stat(Stat.homeCode)}),
   ];
+  return Profile.name != null ? all : all.filter(a => a.id !== "name");      // (web: no name can be set here, so NAME TAG is only for a save that has one)
 } });
 // App.swift lines 21-44, 52-189, 209-211, 691-709 → JS (Bruce Run web port)
 
@@ -15766,7 +15767,7 @@ extend(Game, class {
   /// OPTIONS (Corners.swift) open or shut.
   setOptions(on) { this.state.options = on; Sound.shared.play(SFX.tap); DispatchQueue.main.async(() => { this.fitToHeat(); }); }
   /// His name for the world leaderboard: asked once, when he first comes to the menu after the guide, and again whenever he likes.
-  askName() { this.state.namePrompt = true; this.setCloseUp(false); Sound.shared.play(SFX.tap); }
+  askName() { }      // (web, his word 2026-12-06: the website never takes a player's name; the iPhone app does)
   closeNamePrompt() { this.state.namePrompt = false; UserDefaults.standard.set(true, {forKey: "nameAsked"}); Sound.shared.play(SFX.tap); }
   /// Takes a name for the board: false if it is a change and the wallet cannot pay for it.
   setName(name) {
@@ -15778,6 +15779,7 @@ extend(Game, class {
     Profile.name = name; this.closeNamePrompt(); return true;
   }
   askNameOnce() {
+    return;      // (web: no name is asked for on the website)
     const d = UserDefaults.standard;
     if (!(Profile.name == null && !d.bool({forKey: "nameAsked"}) && !d.bool({forKey: "autopilot"}) && !d.bool({forKey: "noUI"}))) return;
     DispatchQueue.main.asyncAfter(0.6, () => { this.state.namePrompt = true; });
@@ -38020,13 +38022,8 @@ class LeaderboardView extends View {
         new HStack({spacing: 14}, () => [
           new ProfileBadge({image: this.photo, size: 64}),
           new VStack({alignment: 'leading', spacing: 2}, () => [
-            new Button({label: () =>                                           // his name: tap to change it
-              new HStack({spacing: 5}, () => [
-                new Text(Profile.name ?? T("SET YOUR NAME")).lineLimit(1).minimumScaleFactor(0.6),
-                new Image({systemName: "pencil"}).font(Font.system({size: 11, weight: 'black'})).opacity(0.6),
-              ])
+            new Text(Profile.name ?? T("YOU")).lineLimit(1).minimumScaleFactor(0.6)      // (web: no name is taken on the website, so nothing to tap)
               .font(Font.system({size: 14, weight: 'black', design: 'rounded'})).foregroundStyle(Profile.name == null ? gold : Color.white),
-            }, () => { this.game.askName(); }),
             new Text(formatted(mine.first?.metres ?? 0) + " m").font(display(34)).foregroundStyle(new LinearGradient({colors: [Color.white, gold], startPoint: 'top', endPoint: 'bottom'})),
             new Text(this.world && me != null ? fmt(T("#%d in the world"), me) : this.board === Leaderboard.Board.week ? Weekly.icon + " " + Weekly.name + " · " + fmt(T("Ends in %@"), Weekly.endsIn) : T(this.board === Leaderboard.Board.fast ? "Fast Mode: faster and faster" : "Every city and world"))
               .font(Font.system({size: 11, weight: this.world && me != null ? 'black' : 'semibold', design: 'rounded'})).foregroundStyle(this.world && me != null ? gold : Color.white.opacity(0.6)),
@@ -39360,24 +39357,7 @@ class ProfileCard extends View {
         }, () => { this.leave(); this.game.setGallery(true); })
         .buttonStyle(new Press()).fixedSize(),      // (its own width: the caption beside it wraps instead of this, CH/OO/SE)
       ]),
-      new Rectangle().fill(Color.white.opacity(0.12)).frame({height: 1}),
-      new HStack({spacing: 14}, () => [                                           // his name, on the world leaderboard (WorldBoard.swift)
-        new Image({systemName: "globe.americas.fill"}).font(Font.system({size: 30, weight: 'bold'})).foregroundStyle(gold).frame({width: 58}),
-        new VStack({alignment: 'leading', spacing: 3}, () => [
-          new Text(T("NAME")).font(Font.system({size: 12, weight: 'black', design: 'rounded'})).tracking(2).foregroundStyle(Color.white),
-          new Text(Profile.name ?? T("Not set yet")).font(Font.system({size: 17, weight: 'heavy', design: 'rounded'})).foregroundStyle(Profile.name == null ? Color.white.opacity(0.5) : gold).lineLimit(1),
-          new Text(T("Shown with your photo on the world leaderboard.")).font(Font.system({size: 11, weight: 'semibold', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.65)).fixedSize({horizontal: false, vertical: true}),
-        ]),
-        new Spacer({minLength: 0}),
-        new Button({label: () =>
-          new HStack({spacing: 4}, () => [
-            new Text(T(Profile.name == null ? "SET" : "EDIT")),
-            Profile.name != null && !this.state.unlimited ? [new Image({systemName: "circle.circle.fill"}).font(Font.system({size: 10, weight: 'black'})), new Text(`${Game.renamePrice}`)] : null,      // (a change of name costs coins)
-          ])
-          .font(Font.system({size: 12, weight: 'black', design: 'rounded'})).foregroundStyle(ink).padding('horizontal', 12).frame({height: 32}).background(gold, {in: new Capsule()})
-        }, () => { this.leave(); DispatchQueue.main.asyncAfter(0.45, () => { this.game.askName(); }); })      // (once the page has gone: asked while it was still going, the name's field lost the keyboard to the game's view)
-        .buttonStyle(new Press()),
-      ]),
+      // (web: the NAME row is not here - the website never takes a player's name)
     ])
     .padding(14).background(Color.white.opacity(0.07), {in: new RoundedRectangle({cornerRadius: 20})})
     .overlay(new RoundedRectangle({cornerRadius: 20}).stroke(Color.white.opacity(0.12), {lineWidth: 1}))
