@@ -22440,6 +22440,7 @@ class Models {
   /// node(name, {height, fit, stretch, yaw}): a copy scaled to a height (or to fit a box, stretching if `stretch`), turned to `yaw`.
   static node(name, opts) {
     if (opts === undefined) {
+      if (!Models.$got.has(name)) return null;      // (web: its files are fetched first, see $fetch; until then the game draws what it drew before the app had the model)
       Models.lock.lock();
       try {
         const p = Models.protos.get(name); if (p != null) return p.clone();
@@ -22473,9 +22474,38 @@ class Models {
   /// A place's props read from disk ahead of time, off the drawing thread.
   static warm(p) {
     const names = Models.used({by: p}).subtracting(Models.landmarks(p));
-    DispatchQueue.global().async(() => { for (const n of names.sorted()) { Models.node(n); } });
+    Models.$fetch(names).then(() => { DispatchQueue.global().async(() => { for (const n of names.sorted()) { Models.node(n); } }); });      // (web: fetched, then read in)
   }
-  static has(name) { return Bundle.main.path({forResource: name, ofType: "scn"}) != null; }
+  static has(name) { return Models.$got.has(name); }      // (web: the app "has" a model once its files are here; in the Swift: Bundle.main.path(forResource:ofType: "scn") != nil)
+  /// (web, 2026-12-07) The website never fetched the model files, so every real prop was missing: a stack of crates to jump was only
+  /// its small label. $fetch(names) brings each model's two files and the pictures its materials name (<tag>_c, _n, _a), and only then
+  /// counts the model as there. Only the models in $web are fetched: the crate is the one model that is an obstacle. The rooftop
+  /// dressing (air conditioners, plants, lamps...) cost a third more drawing time on a Chromebook-speed test (2026-12-07) and the
+  /// landmarks are 27 MB, so the website keeps the hand-built ones it always drew for those.
+  static async $fetch(names) {
+    const want = [...names].filter(n => Models.$web.has(n) && !Models.$got.has(n) && Assets.has(n + ".scn"));
+    if (want.length === 0) return;
+    const key = want.slice().sort().join(","), going = Models.$going.get(key); if (going != null) return going;
+    const job = (async () => {
+      try {
+        await Assets.preload(want.map(n => n + ".scn"));
+        const pics = new Set();
+        for (const n of want) {
+          const info = Assets.info(n + ".scn"), text = info != null ? Assets.text(info.json) : null; if (text == null) continue;
+          let j = null; try { j = JSON.parse(text); } catch (e) { continue; }
+          for (const m of j.materials ?? []) {
+            const tag = String(m.name ?? "").split("|").filter(x => x !== "")[0]; if (tag == null) continue;
+            for (const f of [tag + "_c.png", tag + "_c.jpg", tag + "_n.jpg", tag + "_a.jpg"]) { if (Assets.has(f)) pics.add(f); }
+          }
+        }
+        if (pics.size > 0) await Assets.preload([...pics]);
+        for (const n of want) { const info = Assets.info(n + ".scn"); if (info != null && Assets.bytes(info.json) != null && Assets.bytes(info.bin) != null) Models.$got.add(n); }
+      } catch (e) { console.warn("Models.$fetch", e); }
+      Models.$going.delete(key);
+    })();
+    Models.$going.set(key, job);
+    return job;
+  }
 
   /// Lets go of every model not in `keep`, so a city's props leave memory with the city.
   static forget({allBut: keep} = {}) {
@@ -22559,6 +22589,9 @@ class Models {
 }
 statics(Models, {
   protos: () => new Map(),
+  $got: () => new Set(),        // (web) models whose files are here
+  $web: () => new Set(["crate"]),      // (web) the models the website fetches
+  $going: () => new Map(),      // (web) fetches under way
   lock: () => new NSLock(),
   /// Who made the models that ask to be credited (CC-BY), from credits.json, written by Tools/models/landmarks.sh from each model's license.
   credits: () => {
@@ -41878,6 +41911,8 @@ const $Boot = {
       const r = await Assets.preloadGroup('boot', (done, total) => $Boot.progress(done, total));
       if (r && r.failed && r.failed.length) console.warn('boot preload: missing', r.failed);
     } catch (e) { $Boot.fail($Boot.t('Could not load the game files. Check the connection, then reload the page.'), e); return; }
+    // (2026-12-07) The props of the city he starts in (crates to jump, about 1 MB), so the first run has them; never waits more than 3 s.
+    try { await Promise.race([Models.$fetch(Models.used({by: Theme.current.place})), new Promise(r => setTimeout(r, 3000))]); } catch (e) { console.warn('boot props', e); }
     $Boot.progress(1, 1);
     $Boot.el('start-sub').textContent = $Boot.t('Ready');
     const play = $Boot.el('start-play'); play.disabled = false; play.focus();
