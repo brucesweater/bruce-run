@@ -36414,11 +36414,27 @@ class GameOverView extends View {
 
   get body() {
     const state = this.state, game = this.game;
+    $webFitOver();
+    const lap = SwiftUIKit.laptop, side = lap && state.droppedBox != null;      // (web, his word 2026-12-07: on a laptop the found box sits beside the score, so RUN AGAIN and MENU stay on a Chromebook's short screen)
+    const boxCard = () => {                                         // the box found on the roofs
+      const b = state.droppedBox;
+      return b != null ? new BoxDropCard({superBox: b}, () => { const r = game.openPhotoBox({superBox: b}); if (r != null) { state.droppedBox = null; this.opening = r; } }) : null;
+    };
+    const score = () => [
+      new Text(state.mood + "  " + T(state.moodLine)).font(Font.system({size: 16, weight: 'heavy', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.9))
+        .padding('horizontal', 16).padding('vertical', 8).background(Color.black.opacity(0.5), {in: new Capsule()}),
+      new Text(state.resultText).font(display(84)).lineLimit(1).minimumScaleFactor(0.5).padding('horizontal', 20).foregroundStyle(new LinearGradient({colors: [gold, accent], startPoint: 'top', endPoint: 'bottom'})),
+      new VStack({spacing: 2}, () => [                                 // GAMEPLAY-10 A5: the skill of the run, and how it was made
+        new Text(`${T("SKILL")} ${formatted(state.skill)}` + (state.newBestSkill ? "  ·  " + T("BEST!") : "")).font(display(26)).foregroundStyle(state.newBestSkill ? gold : Color.white),
+        new Text(state.skillLine).font(Font.system({size: 13, weight: 'heavy', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.8)).lineLimit(1).minimumScaleFactor(0.7),
+      ])
+      .padding('horizontal', 14).padding('vertical', 6).background(Color.black.opacity(0.4), {in: new RoundedRectangle({cornerRadius: 14})}),
+    ];
     return new ZStack(() => [
       new LinearGradient({colors: [Color.black.opacity(0.1), Color.black.opacity(0.82)], startPoint: 'top', endPoint: 'bottom'}).ignoresSafeArea().allowsHitTesting(false),
       new VStack({spacing: 8}, () => [
         new Text(T(state.title)).font(display(50)).foregroundStyle(state.newBest ? gold : Color.white).rotationEffect(Angle.degrees(-4)).shadow({color: Color.black.opacity(0.6), radius: 0, x: 3, y: 4})
-          .lineLimit(1).minimumScaleFactor(0.5).padding('horizontal', 20).padding('top', 54),
+          .lineLimit(1).minimumScaleFactor(0.5).padding('horizontal', 20).padding('top', lap ? 18 : 54),
         new Text(state.reason.uppercased()).font(Font.system({size: 13, weight: 'heavy', design: 'rounded'})).tracking(3).foregroundStyle(Color.white.opacity(0.8)).multilineTextAlignment('center').padding('horizontal', 20),
         new HStack({spacing: 8}, () => [                                // Fast Mode, and where the run came on its leaderboard
           state.fastRun ? new Label(T("FAST MODE"), {systemImage: "bolt.fill"}).font(Font.system({size: 13, weight: 'black', design: 'rounded'})).foregroundStyle(ink).padding('horizontal', 10).frame({height: 26}).background(new LinearGradient({colors: [hex(0xfff06a), hex(0xff8a1a)], startPoint: 'top', endPoint: 'bottom'}), {in: new Capsule()}) : null,
@@ -36429,19 +36445,9 @@ class GameOverView extends View {
           })(),
         ]),
         new Spacer({minLength: 0}),
-        (() => {                                                        // the box found on the roofs
-          const b = state.droppedBox;
-          return b != null ? new BoxDropCard({superBox: b}, () => { const r = game.openPhotoBox({superBox: b}); if (r != null) { state.droppedBox = null; this.opening = r; } }) : null;
-        })(),
+        side ? null : boxCard(),
         new Spacer({minLength: 0}),
-        new Text(state.mood + "  " + T(state.moodLine)).font(Font.system({size: 16, weight: 'heavy', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.9))
-          .padding('horizontal', 16).padding('vertical', 8).background(Color.black.opacity(0.5), {in: new Capsule()}),
-        new Text(state.resultText).font(display(84)).lineLimit(1).minimumScaleFactor(0.5).padding('horizontal', 20).foregroundStyle(new LinearGradient({colors: [gold, accent], startPoint: 'top', endPoint: 'bottom'})),
-        new VStack({spacing: 2}, () => [                                 // GAMEPLAY-10 A5: the skill of the run, and how it was made
-          new Text(`${T("SKILL")} ${formatted(state.skill)}` + (state.newBestSkill ? "  ·  " + T("BEST!") : "")).font(display(26)).foregroundStyle(state.newBestSkill ? gold : Color.white),
-          new Text(state.skillLine).font(Font.system({size: 13, weight: 'heavy', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.8)).lineLimit(1).minimumScaleFactor(0.7),
-        ])
-        .padding('horizontal', 14).padding('vertical', 6).background(Color.black.opacity(0.4), {in: new RoundedRectangle({cornerRadius: 14})}),
+        ...(side ? [new VStack({spacing: 8}, () => score()).fixedSize().overlay({alignment: 'leading'}, () => boxCard().fixedSize().offset({x: -250}))] : score()),      // (what is laid over a view is no part of its layout: the score stays in the middle)
         state.shortBy > 0 ?
           new Text(fmt(T("%d m short of your best"), state.shortBy)).font(Font.system({size: 15, weight: 'heavy', design: 'rounded'})).foregroundStyle(new Color({red: 1, green: 0.55, blue: 0.5}))
           : null,
@@ -36460,7 +36466,7 @@ class GameOverView extends View {
         }, () => { game.start(); })
         .padding('horizontal', 40).padding('top', 14),
         new HStack({spacing: 12}, () => [
-          new Button({label: () => new Text(T("MENU")).font(display(18)).foregroundStyle(Color.white).frame({width: 150, height: 46}).background(Material.ultraThinMaterial, {in: new Capsule()})}, () => { game.menu(); }),
+          new Button({label: () => new Text(T("MENU")).font(display(18)).foregroundStyle(Color.white).frame({width: 150, height: 46}).background(Material.ultraThinMaterial, {in: new Capsule()}).overlay(new Capsule().stroke(Color.white.opacity(0.45), {lineWidth: 1.5}))}, () => { game.menu(); }),      // (web: an outline, the dark pill was lost on the dark road)
           (() => {                                                      // one tap: the card, with his photo on it, to wherever he likes (no coins for it: Apple's 3.2.2)
             const card = this.card;
             return card != null ?
@@ -36472,7 +36478,7 @@ class GameOverView extends View {
           })(),
         ]),
       ])
-      .padding('bottom', 40)
+      .padding('bottom', lap ? 24 : 40).webClass('over-fit')      // (web: over-fit = shrunk to fit a short window, see Web.ui.js $webFitOver)
       .offset({y: this.shown ? 0 : 40}).opacity(this.shown ? 1 : 0),
     ])
     .overlay(() => { const r = this.opening; return r != null ? new BoxOpening({result: r, more: 0, again: () => {}, done: () => { this.opening = null; }}).transition(AnyTransition.opacity) : null; })
@@ -39947,6 +39953,32 @@ class WebOptions extends View {
     return new Capsule().fill(on ? new Color({red: 0.3, green: 0.85, blue: 0.45}) : Color.white.opacity(0.2)).frame({width: 50, height: 30})
       .overlay({alignment: on ? 'trailing' : 'leading'}, () => new Circle().fill(Color.white).frame({width: 24, height: 24}).padding(3).shadow({radius: 2}));
   }
+}
+
+/// (web, his word 2026-12-07: "after the run the menu bar is too far under, you cannot see it on a Chromebook")
+/// The after-run column (class `over-fit`, GameOverView) is shrunk to fit a window too short for all its rows, so RUN AGAIN and MENU
+/// are never under the bottom edge. The scale goes in `--over-z` on <html> (rule in src/web/style.css); 1 when everything fits.
+function $webFitOver() {
+  if (typeof document === 'undefined' || typeof requestAnimationFrame === 'undefined') return;
+  const de = document.documentElement, W = $webFitOver;
+  const fit = () => {
+    const el = document.querySelector('.over-fit');
+    if (el == null) { de.style.removeProperty('--over-z'); return; }
+    if (W.el !== el) {                                      // a new results screen: watch its rows and the window
+      W.ro?.disconnect(); W.mo?.disconnect(); W.el = el;
+      if (typeof ResizeObserver !== 'undefined') { W.ro = new ResizeObserver(() => fit()); W.ro.observe(el); for (const k of el.children) W.ro.observe(k); }
+      if (typeof MutationObserver !== 'undefined') { W.mo = new MutationObserver(() => { if (W.ro != null) for (const k of el.children) W.ro.observe(k); fit(); }); W.mo.observe(el, {childList: true}); }
+    }
+    const cs = getComputedStyle(el);
+    let need = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0) + 8, n = 0;      // (8: a little air, the tilted title stands past its box)
+    for (const k of el.children) { n += 1; if (getComputedStyle(k).flexGrow === '0') need += k.offsetHeight; }      // (the spacers take what is left over: not counted)
+    need += (parseFloat(cs.rowGap) || 0) * Math.max(0, n - 1);
+    const zNow = parseFloat(cs.zoom) || 1, have = el.clientHeight;
+    if (!(need > 0) || !(have > 0)) return;
+    const z = Math.round(1000 * Math.max(0.55, Math.min(1, zNow * have / need))) / 1000;      // (rows and column are measured in the same pixels, whatever the zoom above them)
+    if (Math.abs(z - zNow) > 0.004) { if (z >= 0.999) de.style.removeProperty('--over-z'); else de.style.setProperty('--over-z', String(z)); }
+  };
+  requestAnimationFrame(fit);
 }
 // Web-only (Round 7A; no Swift original): progress kept for good in this browser, and a save code that moves it to another computer
 // with no server. UserDefaults keeps every key in localStorage as `br.<key>` (20-foundation.js `$store`); the code is those keys as
