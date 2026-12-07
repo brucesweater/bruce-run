@@ -21280,12 +21280,12 @@ class PocketCourt {
   goals = [];
   ball = CGPoint.zero; v = CGVector.zero; spin = 0; heading = 0; r = 30;
   court = CGRect.zero; size = CGSize.zero; t = 0; clock = new StepClock();
-  timeLeft = 60; combo = 0; comboLeft = 0; speedLeft = 0; rushLeft = 0; hits = 0; spawned = 0; bumpAt = -9;
+  timeLeft = 50; combo = 0; comboLeft = 0; speedLeft = 0; rushLeft = 0; hits = 0; spawned = 0; bumpAt = -9;
   trail = [];
   motion = new CMMotionManager(); juice = new Juice();
   level = null; from = null; at = null;
   floorImage = null;
-  static length = 60;
+  static length = 50;      // (web, round 22: harder - ten seconds less, smaller goals)
   static comboWindow = 2;
   static full = 1470;
   static boosted = 2550;      // (his app: 9.8 and 17 m/s² full tilt, at SpriteKit's 150 points a metre)
@@ -21311,7 +21311,8 @@ class PocketCourt {
   }
   /// The court: the screen below the score, inside a frame.
   layout(sz) {
-    this.court = CGRect(16, 212, sz.width - 32, max(200, sz.height - 212 - 30));
+    const top = 212 - miniLift(sz), h = max(200, sz.height - top - 30), w = min(sz.width - 32, h * 1.88);      // (web: a wide window gets a real court lying on its side, 94 by 50, not one stretched to the edges)
+    this.court = CGRect((sz.width - w) / 2, top, w, h);
     this.r = max(22, min(34, this.court.width * 0.075));
     if (eq(this.ball, CGPoint.zero)) this.ball = CGPoint(this.court.midX, this.court.midY);
   }
@@ -21390,7 +21391,7 @@ class PocketCourt {
       default: break;
     }
   }
-  get base() { return min(this.court.width, this.court.height) * 0.12; }
+  get base() { return min(this.court.width, this.court.height) * 0.104; }
   /// The next goal (three for a multi): plain ones to begin with, then a special more often than not, as on his app's Bruce Gao court.
   spawn() {
     this.spawned += 1;
@@ -21435,8 +21436,9 @@ class PocketCourt {
   floor(s) {
     const f = this.floorImage; if (f != null && eq(f.size, s)) return f.img;
     const img = new UIGraphicsImageRenderer({size: s}).image(c => {
-      const g = c.cgContext, w = s.width, h = s.height;
-      g.setFillColor(UIColor.hex(0xc98d52).cgColor); g.fill(CGRect.of(CGPoint.zero, s));
+      const g = c.cgContext, side = s.width > s.height, w = side ? s.height : s.width, h = side ? s.width : s.height;
+      if (side) { g.saveGState(); g.translateBy({x: 0, y: s.height}); g.rotate({by: -PI / 2}); }      // (web: painted upright, laid on its side)
+      g.setFillColor(UIColor.hex(0xc98d52).cgColor); g.fill(CGRect(0, 0, w, h));
       let x = 0, k = 0;
       while (x < w) {                                                       // the boards
         const bw = 26 + ((k * 7) % 3) * 4;
@@ -21458,7 +21460,8 @@ class PocketCourt {
         g.addPath(arc.cgPath); g.strokePath();
       }
       const word = new NSAttributedString({string: "BRUCE", attributes: new Map([['font', UIFont.systemFont({ofSize: cr * 0.42, weight: 'black'})], ['foregroundColor', UIColor.gray(1, 0.5)]])});
-      const ws = word.size(); word.draw({at: CGPoint(w / 2 - ws.width / 2, h / 2 - ws.height / 2)});
+      if (side) g.restoreGState();
+      const ws = word.size(); word.draw({at: CGPoint(s.width / 2 - ws.width / 2, s.height / 2 - ws.height / 2)});
       g.setFillColor(UIColor.gray(0, 0.1).cgColor); g.fill(CGRect.of(CGPoint.zero, s));
     });
     this.floorImage = tup({size: s, img: img}); return img;
@@ -21489,7 +21492,7 @@ class PocketCourt {
     }
     inner.fill(new Path({ellipseIn: CGRect(this.ball.x - this.r * 0.95 + 5, this.ball.y - this.r * 0.8 + 9, this.r * 1.9, this.r * 1.6)}), {with: GraphicsContext.Shading.color(Color.black.opacity(0.35))});      // its shadow
     this.drawBall(inner, this.ball, this.r);
-    if (this.phase === MiniPhase.playing) { miniTimer(ctx, sz, {left: this.timeLeft, of: PocketCourt.length, y: 160, t: this.t}); }
+    if (this.phase === MiniPhase.playing) { miniTimer(ctx, sz, {left: this.timeLeft, of: PocketCourt.length, y: 160 - miniLift(sz), t: this.t}); }
     if (this.comboLeft > 0) {                                               // the combo's 2 seconds, draining
       const w = sz.width * 0.4 * (this.comboLeft / PocketCourt.comboWindow);
       ctx.fill(new Path({roundedRect: CGRect(sz.width / 2 - w / 2, 197, w, 5), cornerRadius: 2.5}), {with: GraphicsContext.Shading.color(hex(0xff8a1a))});
@@ -21543,13 +21546,17 @@ class MiniGame extends SwiftEnum {
       case MiniGame.photoMatch: return "Flip the cards to find the pairs among the photos of Bruce's life.";
     }
   }
-  get how() { switch (this) { case MiniGame.skyHop: return "TAP TO FLY"; case MiniGame.paparazzi: return "TAP TO SNAP"; case MiniGame.towerStack: return "TAP TO DROP"; case MiniGame.pocketCourt: return "TILT TO ROLL"; case MiniGame.photoMatch: return "TAP TO FLIP"; } }
+  get how() {
+    if (SwiftUIKit.laptop) { switch (this) { case MiniGame.skyHop: return "SPACE OR CLICK TO FLY"; case MiniGame.paparazzi: return "CLICK TO SNAP"; case MiniGame.towerStack: return "SPACE OR CLICK TO DROP"; case MiniGame.pocketCourt: return "ARROW KEYS TO ROLL"; case MiniGame.photoMatch: return "CLICK TO FLIP"; } }      // (web, round 22: a laptop has keys and a mouse, no fingers)
+    switch (this) { case MiniGame.skyHop: return "TAP TO FLY"; case MiniGame.paparazzi: return "TAP TO SNAP"; case MiniGame.towerStack: return "TAP TO DROP"; case MiniGame.pocketCourt: return "TILT TO ROLL"; case MiniGame.photoMatch: return "TAP TO FLIP"; }
+  }
   get tip() {
     switch (this) {
       case MiniGame.skyHop: return "Fly through the middle of a gap for a CLEAN bonus.";
       case MiniGame.paparazzi: return "Snaps in a row build a combo. A golden Bruce is worth 5. Snap the bodyguard and you lose a heart.";
       case MiniGame.towerStack: return "Line it up exactly for a PERFECT - three in a row grows the floor back.";
-      case MiniGame.pocketCourt: return "Hold your phone however you like: that is level. Goals within 2 seconds of each other chain a combo.";
+      case MiniGame.pocketCourt: if (SwiftUIKit.laptop) return "Hold the arrow keys, or drag with the mouse, to tilt the court. Goals within 2 seconds of each other chain a combo.";
+        return "Hold your phone however you like: that is level. Goals within 2 seconds of each other chain a combo.";
       case MiniGame.photoMatch: return "Every pair adds time. Clear the board for a bonus - the boards get bigger.";
     }
   }
@@ -21746,6 +21753,10 @@ function miniHalo(ctx, p, r, c, t) {
   ctx.fill(new Path({ellipseIn: CGRect(p.x - r * 1.5, p.y - r * 1.5, r * 3, r * 3)}), {with: GraphicsContext.Shading.radialGradient(new Gradient({colors: [c.opacity(0.45), Color.clear]}), {center: p, startRadius: 0, endRadius: r * 1.5})});
   ctx.stroke(new Path({ellipseIn: CGRect(p.x - r, p.y - r, r * 2, r * 2)}), {with: GraphicsContext.Shading.color(c.opacity(0.6 + 0.3 * sin(t * 8))), lineWidth: 2.5});
 }
+/// (web, round 22) A laptop or Chromebook window is wide and short: each game lays itself out for it, and the clock and the board
+/// sit a little higher, where every row counts. Web-only: keep these if the file is translated again.
+function miniWide(sz) { return sz.width > sz.height * 1.2; }
+function miniLift(sz) { return miniWide(sz) ? 44 : 0; }
 /** A clock along the top of the screen: the seconds left, and a bar of them (red at the end). */
 function miniTimer(ctx, size, {left, of: full, y, t} = {}) {
   const k = max(0, min(1, left / full)), low = left < 10, w = size.width - 120;
@@ -21771,7 +21782,10 @@ class SkyHop {
   juice = new Juice();
   get earned() { return this.coins + div(this.score, 2); }
   get status() { return this.phase !== MiniPhase.playing ? null : this.shield ? T("SHIELD") : this.streak >= 2 ? fmt(T("CLEAN ×%d"), this.streak) : null; }
-  get speed() { return min(330, 185 + this.score * 5); }
+  get speed() {                                                           // (web, round 22: harder - quicker from the start, and it keeps climbing longer)
+    const s = min(380, 205 + this.score * 6), first = this.towers.first;
+    return this.score === 0 && first != null && !first.passed && first.x > this.bx + 620 ? s * 3 : s;      // (a wide window: the long empty sky before the first tower goes by in a rush)
+  }
   get bx() { return this.size.width * 0.28; }
   restart() { this.phase = MiniPhase.ready; this.score = 0; this.coins = 0; this.vy = 0; this.towers = []; this.scroll = 0; this.y = this.size.height * 0.45; this.round += 1; this.streak = 0; this.shield = false; }
   press(p) {
@@ -21802,7 +21816,9 @@ class SkyHop {
         }
         this.vy = min(980, this.vy + 1850 * dt); this.y += this.vy * dt; this.scroll += this.speed * dt;
         if (this.towers.isEmpty || (this.towers.last.x < sz.width + 40)) {
-          const gap = max(165, 240 - this.score * 3), gy = Float.random(sz.height * 0.28, sz.height * 0.72);
+          const gap = max(150, 228 - this.score * 3.5), wide = sz.height < 760, last = this.towers.last;      // (web, round 22: tighter gaps; a short window uses more of its height)
+          let gy = Float.random(sz.height * (wide ? 0.22 : 0.28), sz.height * (wide ? 0.78 : 0.72));
+          if (last != null) gy = max(last.gapY - 300, min(last.gapY + 300, gy));      // (never a climb that cannot be flown at this speed)
           const bubble = this.score >= 4 && !this.shield && Int.random(0, 8) === 0;
           this.towers.append(new SkyHop.Tower({x: this.towers.last != null ? this.towers.last.x + 255 : sz.width + 60, gapY: gy, gap, coin: !bubble, bubble}));
         }
@@ -21889,10 +21905,10 @@ statics(MiniPerf, { last: () => null, sum: () => 0.0, n: () => 0, worst: () => 0
 // to begin with, each pair found gives 1.5 s back and a cleared board 6 s - and the boards grow: 12 cards, then 16, then 20.
 
 class PhotoMatch {
-  static start = 45;
+  static start = 40;      // (web, round 22: harder - less time, a shorter look, a second lost for a wrong pair)
   phase = MiniPhase.ready; score = 0; round = 0;
   cards = []; cols = 3; rows = 4; board = 0; open = []; checkAt = Infinity; backAt = Infinity; dealAt = Infinity; previewUntil = 0;
-  previewing = false; timeLeft = 45; streak = 0; pairs = 0; t = 0; clock = new StepClock(); size = CGSize.zero; clearedAt = -9;
+  previewing = false; timeLeft = 40; streak = 0; pairs = 0; t = 0; clock = new StepClock(); size = CGSize.zero; clearedAt = -9;
   owned = range(0, Gallery.regular).filter(i => Shop.ownsPhoto(i));
   pics = new Map();
   juice = new Juice();
@@ -21902,7 +21918,7 @@ class PhotoMatch {
   restart() { this.phase = MiniPhase.ready; this.score = 0; this.timeLeft = PhotoMatch.start; this.streak = 0; this.pairs = 0; this.round += 1; this.checkAt = Infinity; this.backAt = Infinity; this.dealAt = Infinity; this.deal(0); }
   /** A new board: the next size, the photos picked from his and shuffled, and loaded off the main thread. */
   deal(n) {
-    this.board = n; [this.cols, this.rows] = n === 0 ? [3, 4] : n === 1 ? [4, 4] : [4, 5];
+    this.board = n; this.lay();
     const need = div(this.cols * this.rows, 2);
     const pool = this.owned.shuffled(); while (pool.count < need) { pool.append_contentsOf(this.owned.isEmpty ? [0] : this.owned.shuffled()); }
     const pick = [...pool.prefix(need)];
@@ -21915,9 +21931,11 @@ class PhotoMatch {
       });
     }
   }
+  /// (web) Twelve, sixteen, twenty cards: in two long rows in a wide window, where four rows of them were the size of stamps.
+  lay() { const n = this.board, w = miniWide(this.size); [this.cols, this.rows] = n === 0 ? (w ? [6, 2] : [3, 4]) : n === 1 ? (w ? [8, 2] : [4, 4]) : (w ? [10, 2] : [4, 5]); }
   /** The board face up for a moment, to be remembered. */
   preview() {
-    const k = this.board === 0 ? 1.6 : this.board === 1 ? 1.9 : 2.2;
+    const k = this.board === 0 ? 1.2 : this.board === 1 ? 1.5 : 1.8;
     this.previewUntil = this.t + k; this.previewing = true; for (const c of this.cards) { c.want = 1; }
   }
   press(p) {
@@ -21944,7 +21962,7 @@ class PhotoMatch {
     if (this.open.count === 2) this.checkAt = this.t + 0.22;
   }
   // MARK: Layout
-  get area() { return CGRect(16, 214, this.size.width - 32, max(100, this.size.height - 214 - 30)); }
+  get area() { const top = 214 - miniLift(this.size); return CGRect(16, top, this.size.width - 32, max(100, this.size.height - top - 30)); }
   get cardSize() {
     const gap = 10, a = this.area;
     const w = min((a.width - gap * (this.cols - 1)) / this.cols, (a.height - gap * (this.rows - 1)) / this.rows * 0.75);
@@ -21958,7 +21976,7 @@ class PhotoMatch {
   }
   // MARK: Play
   step(now, sz) {
-    this.size = sz;
+    this.size = sz; this.lay();
     for (let i = 0, n = this.clock.steps(now); i < n; i++) this.tick(StepClock.dt);
   }
   tick(dt) {
@@ -21989,29 +22007,30 @@ class PhotoMatch {
       const a = this.open[0], b = this.open[1];
       if (this.cards[a].photo === this.cards[b].photo) {                  // a pair
         this.cards[a].matched = true; this.cards[b].matched = true; this.cards[a].matchedAt = this.t; this.cards[b].matchedAt = this.t; this.open = [];
-        this.streak += 1; this.pairs += 1; const pts = this.streak >= 3 ? 2 : 1; this.score += pts; this.timeLeft += 1.5;
+        this.streak += 1; this.pairs += 1; const pts = this.streak >= 3 ? 2 : 1; this.score += pts; this.timeLeft += 1.0;
         const ra = this.rect(a), rb = this.rect(b), mid = CGPoint((ra.midX + rb.midX) / 2, (ra.midY + rb.midY) / 2);
         for (const r of [ra, rb]) { this.juice.burst(CGPoint(r.midX, r.midY), gold, {n: 14, speed: 240, size: 3.5, gravity: 0, life: 0.5, star: true}); }
         this.juice.say(this.streak >= 3 ? `+${pts}  ×${this.streak}` : `+${pts}`, gold, {at: mid, size: this.streak >= 3 ? 28 : 24});
         Sound.shared.play(SFX.orb(min(7, this.streak))); Haptics.tap('medium');
         if (this.cards.allSatisfy(c => c.matched)) {                      // the board cleared: a bonus, time, and the next
-          this.score += 3; this.timeLeft += 6; this.clearedAt = this.t; this.dealAt = this.t + 1.0;
+          this.score += 3; this.timeLeft += 4; this.clearedAt = this.t; this.dealAt = this.t + 1.0;
           this.juice.say(T("BOARD CLEAR!"), hex(0x7dff9a), {at: CGPoint(this.size.width / 2, this.area.midY), size: 36}); this.juice.flash(hex(0x7dff9a));
           this.juice.burst(CGPoint(this.size.width / 2, this.area.midY), hex(0x7dff9a), {n: 50, speed: 420, size: 4.5, star: true}); Sound.shared.play(SFX.best, {volume: 0.7}); Haptics.win();
         }
       } else {                                                            // not a pair: a shake, and back down
         this.streak = 0; this.cards[a].shakeAt = this.t; this.cards[b].shakeAt = this.t; this.backAt = this.t + 0.55;
+        this.timeLeft = max(0.5, this.timeLeft - 1); { const rb = this.rect(b); this.juice.say("-1s", hex(0xff8a8a), {at: CGPoint(rb.midX, rb.minY - 6), size: 18}); }
         Sound.shared.play(SFX.land, {volume: 0.5}); Haptics.tap('light');
       }
     }
   }
   // MARK: Drawing
   draw(ctx, sz, look, now) {
-    this.size = sz;
+    this.size = sz; this.lay();
     ctx.translateBy({x: this.juice.offset.width, y: this.juice.offset.height});
     look.drawBackdrop(ctx, sz, {shift: CGPoint(sz.width * 0.15, 0), dim: 1.4});
-    if (this.phase === MiniPhase.playing) { miniTimer(ctx, sz, {left: this.timeLeft, of: PhotoMatch.start, y: 160, t: this.t}); }
-    if (this.previewing && this.phase === MiniPhase.playing) { ctx.draw(new Text(T("REMEMBER THEM!")).font(Font.system({size: 15, weight: 'black', design: 'rounded'})).foregroundColor(hex(0x7dff9a)), {at: CGPoint(sz.width / 2, 202)}); }
+    if (this.phase === MiniPhase.playing) { miniTimer(ctx, sz, {left: this.timeLeft, of: PhotoMatch.start, y: 160 - miniLift(sz), t: this.t}); }
+    if (this.previewing && this.phase === MiniPhase.playing) { ctx.draw(new Text(T("REMEMBER THEM!")).font(Font.system({size: 15, weight: 'black', design: 'rounded'})).foregroundColor(hex(0x7dff9a)), {at: CGPoint(sz.width / 2, 202 - miniLift(sz))}); }
     for (let i = 0; i < this.cards.length; i++) { this.drawCard(ctx, i, look); }
     this.juice.draw(ctx, sz);
   }
@@ -22054,7 +22073,7 @@ onLoad(() => conform(PhotoMatch, MiniModel));
 // you are out). 45 seconds, and he gets quicker as it goes.
 
 class Paparazzi {
-  static cols = 3; static rows = 4; static length = 45;
+  static get cols() { return Paparazzi.$wide ? 6 : 3; } static get rows() { return Paparazzi.$wide ? 3 : 4; } static length = 45;      // (web: six across and three down in a wide window)
   phase = MiniPhase.ready; score = 0; round = 0;
   pops = []; hearts = 3; combo = 0; snaps = 0; t = 0; next = 0; timeLeft = 45; size = CGSize.zero; clock = new StepClock();
   shakeAt = -9; flashAt = -9; flashWin = -1;
@@ -22072,7 +22091,12 @@ class Paparazzi {
   }
   drag(p) {}
   // MARK: Layout: the building across the street, its windows in a grid
-  get facade() { return CGRect(18, 206, this.size.width - 36, max(200, this.size.height - 206 - 40)); }
+  get facade() {
+    const W = this.size.width, top = 206 - miniLift(this.size), H = max(200, this.size.height - top - 40);
+    if (!Paparazzi.$wide) return CGRect(18, top, W - 36, H);
+    const c = Paparazzi.cols, r = Paparazzi.rows, h = (H - 32 - 16 * (r - 1)) / r, w = min((W - 36 - 32 - 14 * (c - 1)) / c, h * 1.4), fw = w * c + 14 * (c - 1) + 32;      // (web: windows keep a window's shape; the building is as wide as they need)
+    return CGRect((W - fw) / 2, top, fw, H);
+  }
   window(k) {
     const f = this.facade, gx = 14, gy = 16, pad = 16;
     const w = (f.width - pad * 2 - gx * (Paparazzi.cols - 1)) / Paparazzi.cols, h = min(w * 1.25, (f.height - pad * 2 - gy * (Paparazzi.rows - 1)) / Paparazzi.rows);
@@ -22113,7 +22137,7 @@ class Paparazzi {
     }
   }
   step(now, sz) {
-    this.size = sz;
+    this.size = sz; Paparazzi.$wide = miniWide(sz);
     for (let i = 0, n = this.clock.steps(now); i < n; i++) this.tick(StepClock.dt);
   }
   tick(dt) {
@@ -22133,16 +22157,16 @@ class Paparazzi {
       this.combo = 0;
     }
     this.pops.removeAll_where(p => (p.snapped != null ? this.t - p.snapped > 0.3 : false) || this.t - p.born > p.stay + 0.2);
-    const most = level < 0.3 ? 1 : level < 0.65 ? 2 : 3;
+    const most = level < 0.2 ? 1 : level < 0.5 ? 2 : level < 0.85 ? 3 : 4;      // (web, round 22: harder - more at once and sooner, shorter looks, more bodyguards)
     if (this.t >= this.next && this.pops.count < most) {
       const busy = new Set(this.pops.map(x => x.window)), free = range(0, Paparazzi.cols * Paparazzi.rows).filter(x => !busy.contains(x));
       const k = free.randomElement();
       if (k != null) {
-        const u = Float.random(0, 1), who = u < 0.08 ? Paparazzi.Who.golden : u < 0.08 + 0.12 + 0.12 * level ? Paparazzi.Who.guard_ : Paparazzi.Who.bruce;
-        this.pops.append(new Paparazzi.Pop({window: k, who, born: this.t, stay: (1.25 - 0.6 * level) * (who === Paparazzi.Who.golden ? 0.75 : 1)}));
+        const u = Float.random(0, 1), who = u < 0.08 ? Paparazzi.Who.golden : u < 0.08 + 0.16 + 0.16 * level ? Paparazzi.Who.guard_ : Paparazzi.Who.bruce;
+        this.pops.append(new Paparazzi.Pop({window: k, who, born: this.t, stay: (1.05 - 0.55 * level) * (who === Paparazzi.Who.golden ? 0.75 : 1)}));
         if (who === Paparazzi.Who.golden) { Sound.shared.play(SFX.orb(7), {volume: 0.4}); }
       }
-      this.next = this.t + (0.85 - 0.5 * level) * Float.random(0.7, 1.2);
+      this.next = this.t + (0.78 - 0.48 * level) * Float.random(0.7, 1.2);
     }
   }
   // MARK: Drawing
@@ -22157,9 +22181,9 @@ class Paparazzi {
     let y = f.minY + 10; while (y < f.maxY) { bricks.move({to: CGPoint(f.minX + 4, y)}); bricks.addLine({to: CGPoint(f.maxX - 4, y)}); y += 14; }
     ctx.stroke(bricks, {with: GraphicsContext.Shading.color(Color.black.opacity(0.12)), lineWidth: 1});
     for (let k = 0; k < Paparazzi.cols * Paparazzi.rows; k++) { this.drawWindow(ctx, k, look); }
-    if (this.phase === MiniPhase.playing) { miniTimer(ctx, sz, {left: this.timeLeft, of: Paparazzi.length, y: 160, t: this.t}); }
+    if (this.phase === MiniPhase.playing) { miniTimer(ctx, sz, {left: this.timeLeft, of: Paparazzi.length, y: 160 - miniLift(sz), t: this.t}); }
     let hx = sz.width - 30;                                               // the hearts
-    for (let k = 0; k < 3; k++) { this.drawHeart(ctx, CGPoint(hx, 200 - 12), 9, {on: k < this.hearts}); hx -= 24; }
+    for (let k = 0; k < 3; k++) { this.drawHeart(ctx, CGPoint(hx, 200 - 12 - miniLift(sz)), 9, {on: k < this.hearts}); hx -= 24; }
     this.juice.draw(ctx, sz);
   }
   drawWindow(ctx, k, look) {
@@ -22248,18 +22272,22 @@ class TowerStack {
   static hover = 26;
   get earned() { return div(this.score, 2) + this.perfects + div(this.score, 10) * 5; }
   get status() { return this.phase !== MiniPhase.playing ? null : this.combo >= 2 ? fmt(T("PERFECT ×%d"), this.combo) : this.score > 0 ? fmt(T("%d FLOORS"), this.score) : null; }
-  get speed() { return min(400, 185 + this.score * 7); }
-  perfect(w) { return max(9, w * 0.07); }     // how near the middle is PERFECT
-  get widest() { return this.size.width * 0.6; }
+  get speed() { return min(520, 215 + this.score * 9); }      // (web, round 22: harder - a quicker swing, a narrower PERFECT, less forgiven)
+  perfect(w) { return max(7, w * 0.055); }     // how near the middle is PERFECT
+  /// (web) The crane's reach: the whole screen on a phone, a column in the middle of a wide window (where the first floor was 800 points across and could not be missed).
+  get span() { return min(this.size.width, max(430, this.size.height * 0.8)); }
+  get lo() { return (this.size.width - this.span) / 2; }
+  get hi() { return (this.size.width + this.span) / 2; }
+  get widest() { return this.span * 0.6; }
   get ground() { return this.size.height - 120; }
   restart() { this.phase = MiniPhase.ready; this.score = 0; this.perfects = 0; this.combo = 0; this.debris = []; this.falling = null; this.cam = 0; this.camV = 0; this.sway = 0; this.swayV = 0; this.bounce = 0; this.bounceV = 0; this.hold = 0; this.punch = 0; this.punchV = 0; this.round += 1; this.setUp(this.size); }
   setUp(sz) {
-    this.floors = [new TowerStack.Floor({x: sz.width / 2, w: sz.width * 0.6, landed: -9})]; this.bx = sz.width / 2; this.side = -1; this.swing();
+    this.floors = [new TowerStack.Floor({x: sz.width / 2, w: this.widest, landed: -9})]; this.bx = sz.width / 2; this.side = -1; this.swing();
   }
   /// The next floor, as wide as the top one, coming in from one side (each from the other).
   swing() {
     this.mw = this.floors.last?.w ?? this.widest; this.side = -this.side;
-    this.mx = this.side < 0 ? -this.mw / 2 - 6 : this.size.width + this.mw / 2 + 6; this.dir = -this.side; this.mv = this.dir * this.speed * 3; this.entering = true;      // from off the screen, fast: it settles to its pace as it comes over the tower
+    this.mx = this.side < 0 ? -this.mw / 2 - 6 : this.size.width + this.mw / 2 + 6; this.dir = -this.side; this.mv = this.dir * this.speed * 3 * max(1, this.size.width / this.span * 0.8); this.entering = true;      // from off the screen, fast: it settles to its pace as it comes over the tower
     this.tilt = -this.dir * 0.05; this.tiltV = 0;
   }
   press(p) {
@@ -22279,11 +22307,11 @@ class TowerStack {
   land(x, w) {
     const top = this.floors.last; if (top == null) return;
     let dx = x - top.x;
-    const landY = this.y(this.floors.count) + TowerStack.h / 2, tol = this.perfect(top.w), good = abs(dx) > tol && abs(dx) <= tol * 2.2;
+    const landY = this.y(this.floors.count) + TowerStack.h / 2, tol = this.perfect(top.w), good = abs(dx) > tol && abs(dx) <= tol * 1.8;
     if (good) { x = top.x + dx * 0.5; dx = x - top.x; }                    // a near miss: half of it is forgiven
     if (abs(dx) <= tol) {                                                 // PERFECT: right on it, and it stays whole (three in a row grows it back a little)
       this.combo += 1; this.perfects += 1; this.ripple = this.t;
-      const grow = this.combo >= 3 ? 12 : 0;
+      const grow = this.combo >= 3 ? 8 : 0;
       this.floors.append(new TowerStack.Floor({x: top.x, w: min(this.widest, top.w + grow), landed: this.t})); Sound.shared.play(SFX.orb(min(7, this.combo))); Haptics.tap('medium');
       this.juice.say(this.combo > 1 ? fmt(T("PERFECT ×%d"), this.combo) : T("PERFECT!"), gold, {at: CGPoint(this.size.width / 2, landY - 70), size: 26});
       this.juice.burst(CGPoint(top.x - top.w / 2, landY), gold, {n: 10, speed: 200, size: 3, star: true}); this.juice.burst(CGPoint(top.x + top.w / 2, landY), gold, {n: 10, speed: 200, size: 3, star: true});
@@ -22332,8 +22360,8 @@ class TowerStack {
       if (this.hold > 0) { this.hold -= dt; }                                      // (a PERFECT: everything waits a moment)
       else if (this.falling == null) {                                        // swinging: steady across the middle, easing round at each end
         const was = this.mv;
-        if (this.entering) { if (this.mx > this.mw / 2 - 30 && this.mx < this.size.width - this.mw / 2 + 30) { this.entering = false; } }
-        else if (this.mx > this.size.width - this.mw / 2 + 30) { this.dir = -1; } else if (this.mx < this.mw / 2 - 30) { this.dir = 1; }
+        if (this.entering) { if (this.mx > this.lo + this.mw / 2 - 30 && this.mx < this.hi - this.mw / 2 + 30) { this.entering = false; } }
+        else if (this.mx > this.hi - this.mw / 2 + 30) { this.dir = -1; } else if (this.mx < this.lo + this.mw / 2 - 30) { this.dir = 1; }
         if (!this.entering) { this.mv += (this.dir * this.speed - this.mv) * min(1, dt * 8); }
         this.mx += this.mv * fdt;
         // the cable: the floor hangs back when it speeds up and swings on when it slows, and comes to rest on a spring
@@ -38518,6 +38546,7 @@ class MiniGameView extends View {
     this.kind = kind; this.look = look; this.game = game; this.state = state; this.close = close; this.$initial('model', kind.model());
   }
   get body() {
+    MiniGameView.$now = this;                                           // (web: the keys reach the game on screen through this, see $WebKeys)
     return new ZStack(() => [
       new TimelineView(TimelineSchedule.animation({minimumInterval: 1.0 / 60}), tl =>      // (sixty a second at the most: on a 120 Hz phone twice that doubled the work for nothing the eye wanted - the games glide between steps as it is)
         new Canvas({opaque: true}, (ctx, size) => {
@@ -38534,9 +38563,10 @@ class MiniGameView extends View {
     ])
     .background(Color.black)
     .onAppear(() => { this.game.miniPlaying(true); Haptics.ready(); })
-    .onDisappear(() => { this.game.miniPlaying(false); });
+    .onDisappear(() => { this.game.miniPlaying(false); MiniGameView.$now = null; });
   }
   get overlay() {
+    if (this.model.phase === MiniPhase.over) { if (MiniGameView.$overRound !== this.model.round) { MiniGameView.$overRound = this.model.round; MiniGameView.$overAt = performance.now(); } } else { MiniGameView.$overRound = -1; }      // (web: when it ended, so a key still held from the game does not start the next)
     return new ZStack(() => [
       new VStack(() => [
         new HStack({alignment: 'top'}, () => [
@@ -41374,6 +41404,13 @@ Bindings(UpgradesCard, ['pending']);
 // tools: node work/r9b/missing.mjs lists every T("…") literal that has no row in either table.
 
 const $WEB_LOC = [
+  // Round 22: the mini games on a laptop (keys and a mouse)
+  ["SPACE OR CLICK TO FLY", ["按空格或点击飞行", "スペースかクリックで飛ぶ", "스페이스 또는 클릭으로 날기", "ESPACIO O CLIC PARA VOLAR"]],
+  ["CLICK TO SNAP", ["点击拍照", "クリックで撮影", "클릭해서 찍기", "CLIC PARA LA FOTO"]],
+  ["SPACE OR CLICK TO DROP", ["按空格或点击放下", "スペースかクリックで落とす", "스페이스 또는 클릭으로 내려놓기", "ESPACIO O CLIC PARA SOLTAR"]],
+  ["ARROW KEYS TO ROLL", ["用方向键滚球", "矢印キーで転がす", "방향키로 굴리기", "FLECHAS PARA RODAR"]],
+  ["CLICK TO FLIP", ["点击翻牌", "クリックでめくる", "클릭해서 뒤집기", "CLIC PARA VOLTEAR"]],
+  ["Hold the arrow keys, or drag with the mouse, to tilt the court. Goals within 2 seconds of each other chain a combo.", ["按住方向键，或用鼠标拖动，让球场倾斜。2 秒内连续进球可以连击。", "矢印キーを押すか、マウスでドラッグしてコートを傾けよう。2秒以内に続けてゴールするとコンボ。", "방향키를 누르거나 마우스로 끌어 코트를 기울이세요. 2초 안에 연달아 골을 넣으면 콤보.", "Mantén las flechas, o arrastra con el ratón, para inclinar la cancha. Goles con menos de 2 segundos entre sí hacen combo."]],
   // GAMEPLAY-10 (Round 8): the new tricks, the HUD, the results, the menu buttons, the practice picker
   ["THREAD", ["穿针!", "糸通し!", "실 꿰기!", "¡ENHEBRADO!"]],
   ["CHAIN", ["连招", "チェーン", "체인", "CADENA"]],
@@ -41980,8 +42017,21 @@ const $WebKeys = {
       if (esc || go || k.startsWith('Arrow') || 'KeyW KeyA KeyS KeyD'.includes(k)) $WebKeys.eat(e);
       return;
     }
+    if (e.repeat && !g.miniOn) return;
+    if (k === 'KeyM' && !e.repeat) { g.toggleSound(); $WebKeys.eat(e); return; }
+    const mini = g.miniOn ? MiniGameView.$now : null;
+    if (mini) {                                                             // a mini game on screen (round 22): Space/Enter is its tap, Esc leaves it; nothing reaches the run behind it
+      if (onButton) return;
+      const m = mini.model, tapGame = mini.kind === MiniGame.skyHop || mini.kind === MiniGame.towerStack;
+      if (esc && !e.repeat) mini.close();
+      else if (go && !e.repeat) {
+        if (m.phase === MiniPhase.over) { if (performance.now() - (MiniGameView.$overAt ?? 0) > 700) m.restart(); }
+        else if (m.phase === MiniPhase.ready || tapGame) { m.press(CGPoint(m.size.width / 2, m.size.height / 2)); m.release(); }
+      }
+      if (esc || go) $WebKeys.eat(e); else if (k.startsWith('Arrow')) e.preventDefault();      // (the arrows go on to $Tilt: Pocket Court)
+      return;
+    }
     if (e.repeat) return;
-    if (k === 'KeyM') { g.toggleSound(); $WebKeys.eat(e); return; }
     if (esc && $swLayerStack.length) {                                      // a sheet, an alert or a full-screen page on top: closed
       const top = $swLayerStack[$swLayerStack.length - 1];
       if (top.props?.k === 'fullScreenCover' && s.options && $swLayerStack.length === 1) g.setOptions(false); else top.$dismiss();
