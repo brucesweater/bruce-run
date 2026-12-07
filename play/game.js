@@ -4229,6 +4229,41 @@ function $scnSubscribe(n) {
     seen.add(m); n.$unsubs.push(m.$addOwner(() => { if (n.$mesh) $scnRefreshMats(n); }));
   }
 }
+// (web speed, 2026-12-07) Now that the scene root is not recomputed every frame, an object put under a new parent must say so
+// itself: three's add() does not mark it, and its world matrix would stay where it was.
+{
+  const add0 = THREE.Object3D.prototype.add;
+  THREE.Object3D.prototype.add = function (o) { if (arguments.length === 1 && o && o.isObject3D) o.matrixWorldNeedsUpdate = true; return add0.apply(this, arguments); };
+}
+/** (web speed, 2026-12-07) three's updateMatrixWorld, but hidden subtrees are left alone: two thirds of the scene's objects are
+ *  hidden (the hero carries every outfit and all the gear, one set shown), and three recomputed all their world matrices whenever
+ *  the hero moved, that is every frame. A hidden child that its parent's move passes by is marked, so the frame it is shown again
+ *  it and everything under it catch up before anything is drawn. `$keepWorld` (the chain above a skeleton's bones) is never passed
+ *  by. Code that needs the world matrix of an object that may be hidden asks $scnFreshWorld(o). */
+THREE.Object3D.prototype.updateMatrixWorld = function (force) {
+  if (this.matrixAutoUpdate) this.updateMatrix();
+  if (this.matrixWorldNeedsUpdate || force) {
+    if (this.matrixWorldAutoUpdate === true) { if (this.parent === null) this.matrixWorld.copy(this.matrix); else this.matrixWorld.multiplyMatrices(this.parent.matrixWorld, this.matrix); }
+    this.matrixWorldNeedsUpdate = false; force = true;
+  }
+  const ch = this.children;
+  for (let i = 0, l = ch.length; i < l; i++) {
+    const c = ch[i];
+    if (c.visible === false && c.$keepWorld !== true) { if (force) c.matrixWorldNeedsUpdate = true; continue; }
+    c.updateMatrixWorld(force);
+  }
+};
+/** The object with a current world matrix even when it or something above it is hidden (see updateMatrixWorld above). */
+function $scnFreshWorld(o) {
+  for (let k = o; k; k = k.parent) if (k.visible === false) { o.updateWorldMatrix(true, false); break; }
+  return o;
+}
+/** (web speed) three draws a see-through two-sided material twice (backs, then fronts), looking its shader up again each time.
+ *  Where one pass gives the very same pixels it is drawn once: a flat plane (it has no back behind its front), and an unlit
+ *  additive material that writes no depth (adding light is the same in any order). Everything else keeps the two passes. */
+function $scnOnePass(r, s, c, g, m) {
+  if (m.transparent === true) m.forceSinglePass = this.$flat === true || (m.isMeshBasicMaterial === true && m.blending === THREE.AdditiveBlending && m.depthWrite === false);
+}
 function $scnBuildMesh(n) {
   const g = n.$geo, rec = g.$acquire();
   const mats = $scnMatList(n, rec.geo);
@@ -4238,6 +4273,7 @@ function $scnBuildMesh(n) {
   mesh.$base = rec.geo; $scnSetMats(mesh, rec.geo, mats);
   mesh.matrixAutoUpdate = false;
   if (rec.scale) mesh.matrix.makeScale(rec.scale[0], rec.scale[1], rec.scale[2]);
+  mesh.$flat = g instanceof SCNPlane; mesh.onBeforeRender = $scnOnePass;
   mesh.castShadow = n.$cast; mesh.receiveShadow = true; mesh.renderOrder = n.$order; mesh.$node = n;
   if (rec.extra) { // line / point elements: drawn by their own objects
     mesh.$extra = [];
@@ -4270,6 +4306,7 @@ function $scnBindSkins() {
     if (!sk.bones.every(b => b.$obj !== null)) continue;
     const inv = sk.boneInverseBindTransforms.map(v => new THREE.Matrix4().fromArray((v.scnMatrix4Value ?? v).elements));
     const skel = new THREE.Skeleton(sk.bones.map(b => b.$obj), inv);
+    for (const b of sk.bones) for (let k = b.$obj; k && k.$keepWorld !== true; k = k.parent) k.$keepWorld = true;      // (bones are followed even where something above them is hidden)
     mesh.bindMode = 'attached';
     mesh.bind(skel, new THREE.Matrix4());
     $SCN.skins.delete(n);
@@ -4453,7 +4490,7 @@ function $scnApplyConstraints(camObj) {
           const e = camObj.matrixWorld.elements; want.setFromAxisAngle($SCN.v3.set(1, 0, 0), Math.atan2(-e[9], Math.hypot(e[8], e[10])));
         } else want.copy(cq);
       } else if (c instanceof SCNLookAtConstraint && c.target) {
-        const t = c.target.$obj; const tw = t ? $SCN.v3.setFromMatrixPosition(t.matrixWorld) : (() => { const p = c.target.simdWorldPosition; return $SCN.v3.set(p.$x, p.$y, p.$z); })();
+        const t = c.target.$obj; const tw = t ? $SCN.v3.setFromMatrixPosition($scnFreshWorld(t).matrixWorld) : (() => { const p = c.target.simdWorldPosition; return $SCN.v3.set(p.$x, p.$y, p.$z); })();
         o.parent.updateWorldMatrix(true, false);
         const me = tmpP.set(n.$p.$x, n.$p.$y, n.$p.$z).applyMatrix4(o.parent.matrixWorld);
         const m = $SCN.m1.lookAt(me, tw, tmpS.set(c.worldUp.$x, c.worldUp.$y, c.worldUp.$z));
@@ -4706,6 +4743,7 @@ class SCNScene {
     $scnInit();
     if (!this.$scene3) {
       const s = new THREE.Scene(); s.$sceneOf = this; this.$scene3 = s;
+      s.matrixAutoUpdate = false;      // (web speed, 2026-12-07: the root never moves; left on, three marked it moved on every pass and so recomputed every object's world matrix twice a frame)
       $scnRealize(this.rootNode, s, 1);
     }
     this.$views++;
@@ -5899,7 +5937,7 @@ class SCNView extends UIView {
     }
     if (this.$camera3 !== c && c.isOrthographicCamera) this.$activeCam = c; else this.$activeCam = c;
     const m = $SCN.m1;
-    if (pov && pov.$obj && $scnSceneOf(pov) === this.$scene) m.copy(pov.$obj.matrixWorld); else if (pov) $scnWorld(pov, m); else m.identity();
+    if (pov && pov.$obj && $scnSceneOf(pov) === this.$scene) m.copy($scnFreshWorld(pov.$obj).matrixWorld); else if (pov) $scnWorld(pov, m); else m.identity();
     m.decompose($SCN.v1, $SCN.q1, $SCN.v2); $SCN.v2.set(1, 1, 1);
     c.matrixAutoUpdate = false; c.matrix.compose($SCN.v1, $SCN.q1, $SCN.v2); c.matrixWorld.copy(c.matrix); c.matrixWorldInverse.copy(c.matrix).invert();
     return c;

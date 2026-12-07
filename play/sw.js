@@ -2,7 +2,7 @@
 // A second visit starts at once: vendor/ and assets/ come from the cache (cache-first, the files never change under one name);
 // the page, game.js, style.css and assets/manifest.json are network-first (a new build is seen at once; the cache only when offline).
 // A broken or stale cache must never stop the game: every failure falls back to the network as if there were no worker.
-const BUILD = '2dd2560ac459';
+const BUILD = '994565df4d08';
 const CACHE = 'brw-' + BUILD;
 self.addEventListener('install', e => { self.skipWaiting(); });
 self.addEventListener('activate', e => {
