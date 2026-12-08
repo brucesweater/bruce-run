@@ -13939,7 +13939,7 @@ class Daily {
     const r = () => { seed = u64(seed * 6364136223846793005n + 1442695040888963407n); return Number((seed >> 33n) % 1000000n); };
     const owned = Theme.picks.filter(c => Shop.ownsCity(c)).map(c => Theme.all[c].place);      // only his own cities (a paired city by its first half)
     const pairs = owned.contains_where(p => Theme.partner(p.rawValue) != null);
-    let kinds = Daily.Kind.allCases.filter(k => ![Daily.Kind.spellIn, Daily.Kind.cityRun, Daily.Kind.cityDay, Daily.Kind.miniPlays, Daily.Kind.catchScore, Daily.Kind.score, Daily.Kind.nearMisses].contains(k) && (k !== Daily.Kind.switches || pairs) && k.mini == null), out = [];
+    let kinds = Daily.Kind.allCases.filter(k => ![Daily.Kind.spellIn, Daily.Kind.cityRun, Daily.Kind.cityDay, Daily.Kind.miniPlays, Daily.Kind.catchScore, Daily.Kind.score].contains(k) && (k !== Daily.Kind.switches || pairs) && k.mini == null), out = [];
     if (!owned.isEmpty) {                                                 // one or two in cities of his (not always the one he plays in): spell BRUCE there, a run there, or metres there over the day
       let left = [...owned];
       for (let _i = 0, n = (owned.count >= 2 && r() % 2 === 0 ? 2 : 1); _i < n; _i++) {
@@ -18184,7 +18184,7 @@ extend(Game, class {
         }
         const m = Stunt.allCases.first_where(x => x.trick === name);
         if (m != null) { Stunt.didTrick(name); this.untaught.remove(m); if (this.tipShown === m) { this.tipUntil = min(this.tipUntil, this.clock + 0.7); } }      // he has found it
-        /* (web, round 22: no trick pop-ups with points - the skill system is gone at his word; the moves still count for tasks and tips) */ if (Game.logTricks) { NSLog("BR trick %@ at %dm", name, Int(this.runner.distance)); }
+        this.popup(T(name), pts); if (Game.logTricks) { NSLog("BR trick %@ at %dm", name, Int(this.runner.distance)); }
         break;
       }
       case 'crash': { const why = e._0; Sound.shared.play(SFX.crash); this.shake = 0.9; Haptics.fail(); this.die(why); break; }
@@ -25926,7 +25926,7 @@ class Runner {
   award(name, points, {flow: add = 0.4} = {}) { this.trick(name, points, {flow: add}); }
   trick(name, points, {flow: add} = {}) {
     const scored = points * this.multiplier * this.gain;
-    this.bonus += scored; this.events.append(RunnerEvent.trick(name, scored));      // (web, round 22: no flow from tricks, so no multiplier and no RUSH - the skill system is gone at his word)
+    this.bonus += scored; this.flow = min(4.99, this.flow + add); this.events.append(RunnerEvent.trick(name, scored));      // (web, round 23: the meter and RUSH are back at his word; only the skill score is gone - nothing shows points)
     if (points > 0 && name !== "JACKPOT") {                                     // (a red envelope's jackpot is luck, not skill)
       this.skill += scored;
       this.chain = this.chain > 0 && this.clock - this.chainT <= Runner.chainGap ? this.chain + 1 : 1; this.chainT = this.clock; this.bestChain = max(this.bestChain, this.chain);
@@ -26333,7 +26333,7 @@ class Runner {
       if (d < 0.95) {
         o.taken = true; o.node.removeFromParentNode();
         this.orbStreak = this.clock - this.lastOrb < 0.7 ? min(7, this.orbStreak + 1) : 0; this.lastOrb = this.clock;
-        this.orbs += (this.handsome ? this.glory.gain : 1) * (this.has(Power.frenzy) ? 3 : 1); this.bonus += 5 * this.multiplier * this.gain;      /* (web, round 22: coins add no flow either - no RUSH) */
+        this.orbs += (this.handsome ? this.glory.gain : 1) * (this.has(Power.frenzy) ? 3 : 1); this.bonus += 5 * this.multiplier * this.gain; this.flow = min(4.99, this.flow + 0.03);
         this.events.append(RunnerEvent.orb(this.orbStreak));
         if (o.weave > 0) {                                                      // GAMEPLAY-10 A2: the last orb of a weave, none of it missed: THREAD
           const left = (world.weaves.get(o.weave) ?? 1) - 1;
@@ -36430,6 +36430,54 @@ class HUDView extends View {
 
   get body() {
     const state = this.state, game = this.game;
+    const wide = typeof innerWidth !== 'undefined' && innerWidth > innerHeight * 1.2;      // (web, round 23, his word: "I do want the texts, just not block Bruce": a short landscape window has no room under the corners)
+    const slots = () =>
+            new ViewThatFits({in: 'horizontal'}, () => [
+              new WordSlots({word: state.word, held: state.letters, slot: state.word.count > 5 ? 16 : 21, type: state.word.count > 5 ? 12 : 14, gap: state.word.count > 5 ? 2 : 3}),
+              new WordSlots({word: state.word, held: state.letters, slot: 13, type: 10.5, gap: 1.5}),
+              new WordSlots({word: state.word, held: state.letters, slot: 10.5, type: 8.5, gap: 1}),
+            ])
+            .padding('top', 8).allowsHitTesting(false);
+    const centre = () => [
+            state.doorIn >= 0 ?                                             // a city door is coming up: where it leads, and how far off it is
+              new Text(`🚪 ${state.doorTo}  ·  ${state.doorIn} m`).font(Font.system({size: 14, weight: 'heavy', design: 'rounded'})).foregroundStyle(ink).lineLimit(1)
+                .padding('horizontal', 12).padding('vertical', 5).background(gold, {in: new Capsule()}).padding('top', 6)
+                .transaction(t => { t.animation = null; }).allowsHitTesting(false).transition(AnyTransition.opacity)
+              : null,
+            state.handsome ?
+              new VStack({spacing: 5}, () => [
+                new Text(state.gloryIcon + " " + T(state.gloryName)).font(display(25)).foregroundStyle(ink).lineLimit(1).minimumScaleFactor(0.6).padding('horizontal', 16).padding('vertical', 6)
+                  .background(new LinearGradient({colors: [hex(state.gloryHex), gold], startPoint: 'top', endPoint: 'bottom'}), {in: new Capsule()}).shadow({color: hex(state.gloryHex), radius: 14}),
+                new Capsule().fill(Color.white.opacity(0.28)).frame({width: 150, height: 7}).overlay({alignment: 'leading'}, () => new Capsule().fill(gold).frame({width: max(7, 150 * state.handsomeLeft), height: 7})),
+              ])
+              .padding('top', 8).transition(AnyTransition.scale.combined({with: AnyTransition.opacity})).allowsHitTesting(false)
+              : null,
+            state.rush ? new Text(T("RUSH!")).font(display(34)).foregroundStyle(gold).shadow({color: accent, radius: 12}).padding('top', 4).transition(AnyTransition.scale.combined({with: AnyTransition.opacity})).allowsHitTesting(false) : null,
+            (() => {
+              const hint = state.hint;
+              return hint != null ?
+                new Text($webHint(hint)).font(display(26)).foregroundStyle(Color.white).lineLimit(1).minimumScaleFactor(0.5)
+                  .padding('horizontal', 22).padding('vertical', 12)
+                  .background(Color.black.opacity(0.55), {in: new Capsule()}).overlay(new Capsule().stroke(accent, {lineWidth: 2.5}))
+                  .padding('horizontal', 16).padding('top', 34).transition(AnyTransition.scale({scale: 0.6}).combined({with: AnyTransition.opacity})).id(hint).allowsHitTesting(false)
+                : null;
+            })(),
+            (() => {                                                        // a move he has not found yet, the first time it can be done
+              const m = state.moveTip;
+              return m != null ? new StuntTipView({move: m, keys: $webInput.keys}).padding('top', state.hint == null ? 30 : 10).transition(AnyTransition.scale({scale: 0.7}).combined({with: AnyTransition.opacity})).allowsHitTesting(false) : null;
+            })(),
+            new VStack({spacing: 4}, () => [      // (web, his word 2026-12-07: "whenever there is text move them up, otherwise it blocks Bruce": under the top of the HUD now, not over him)
+              new ForEach(state.popups, p =>
+                new HStack({spacing: 8}, () => [
+                  new Text(p.text).font(display(24)).foregroundStyle(p.points > 0 ? Color.white : p.points < 0 ? gold : new Color({red: 1, green: 0.4, blue: 0.4})),
+                  null,                                                       // (web, round 23, his word: the trick's name stays, its points do not - there is no score)
+                ])
+                .shadow({color: Color.black.opacity(0.7), radius: 0, x: 2, y: 2})
+                .transition(AnyTransition.asymmetric({insertion: AnyTransition.scale({scale: 0.4}).combined({with: AnyTransition.opacity}), removal: AnyTransition.move({edge: 'top'}).combined({with: AnyTransition.opacity})}))
+              ),
+            ])
+            .frame({height: 110, alignment: 'top'}).padding('top', 8).allowsHitTesting(false),
+    ];
     return new ZStack(() => [
       state.rush || state.handsome ?
         new RoundedRectangle({cornerRadius: 44}).strokeBorder(new LinearGradient({colors: [accent, gold], startPoint: 'top', endPoint: 'bottom'}), {lineWidth: state.handsome ? 12 : 7})
@@ -36454,14 +36502,14 @@ class HUDView extends View {
             ])
             .padding('horizontal', 9).padding('vertical', 3).background(Color.black.opacity(0.45), {in: new Capsule()})
             .animation(Animation.spring({response: 0.3, dampingFraction: 0.5}), {value: state.looks}),
-            null && new HStack({spacing: 8}, () => [      // (web, round 22: no multiplier or flow bar - the skill system is gone at his word)
-              new Text(`×${state.mult}`).font(display(20)).foregroundStyle(state.rush ? Color.black : Color.white)
+            new HStack({spacing: 8}, () => [              // (web, round 23, his word: keep RUSH and the meter, just no score: a bolt where the ×2 score multiplier was)
+              new Image({systemName: "bolt.fill"}).font(Font.system({size: 15, weight: 'black'})).foregroundStyle(state.rush ? Color.black : Color.white)
                 .padding('horizontal', 10).padding('vertical', 2)
                 .background(state.rush ? new AnyShapeStyle(gold) : new AnyShapeStyle(Color.black.opacity(0.45)), {in: new Capsule()}),
               new Capsule().fill(Color.white.opacity(0.22)).frame({width: 92, height: 9})
                 .overlay({alignment: 'leading'}, () => new Capsule().fill(new LinearGradient({colors: [gold, accent], startPoint: 'leading', endPoint: 'trailing'})).frame({width: max(9, 92 * state.flow), height: 9})),
             ]),
-            false ?                                                     // (web, round 22: no CHAIN - the skill system is gone) GAMEPLAY-10 A4: tricks one after another; it cashes in 2.5 s after the last
+            state.chain > 1 ?                                           // GAMEPLAY-10 A4: tricks one after another; it cashes in 2.5 s after the last
               new Text(`${T("CHAIN")} x${state.chain}`).font(display(17)).foregroundStyle(ink)
                 .padding('horizontal', 10).padding('vertical', 2).background(new LinearGradient({colors: [gold, accent], startPoint: 'leading', endPoint: 'trailing'}), {in: new Capsule()})
                 .transition(AnyTransition.scale({scale: 0.5, anchor: 'leading'}).combined({with: AnyTransition.opacity}))
@@ -36481,12 +36529,7 @@ class HUDView extends View {
           new Spacer({minLength: 4}),
           // The word he is spelling: BRUCE, then HANDSOME, then LEGENDARY. Nine letters do not fit between the score and the coins at
           // full size on every phone, so the row is offered in three sizes and the largest that fits is used.
-          new ViewThatFits({in: 'horizontal'}, () => [
-            new WordSlots({word: state.word, held: state.letters, slot: state.word.count > 5 ? 16 : 21, type: state.word.count > 5 ? 12 : 14, gap: state.word.count > 5 ? 2 : 3}),
-            new WordSlots({word: state.word, held: state.letters, slot: 13, type: 10.5, gap: 1.5}),
-            new WordSlots({word: state.word, held: state.letters, slot: 10.5, type: 8.5, gap: 1}),
-          ])
-          .padding('top', 8).allowsHitTesting(false),
+          wide ? new VStack({spacing: 0}, () => [slots(), ...centre()]) : slots(),      // (web, round 23: in a landscape window the texts sit right under the word, beside the score and coins, so they stay high above Bruce)
           new Spacer({minLength: 4}),
           new VStack({alignment: 'trailing', spacing: 8}, () => [
             new HStack({spacing: 6}, () => [
@@ -36502,44 +36545,7 @@ class HUDView extends View {
           .fixedSize(),
         ])
         .padding('horizontal', 20).padding('top', 6).webSpread(),      // (web: score and coins in the window's corners in landscape)
-        state.doorIn >= 0 ?                                             // a city door is coming up: where it leads, and how far off it is
-          new Text(`🚪 ${state.doorTo}  ·  ${state.doorIn} m`).font(Font.system({size: 14, weight: 'heavy', design: 'rounded'})).foregroundStyle(ink).lineLimit(1)
-            .padding('horizontal', 12).padding('vertical', 5).background(gold, {in: new Capsule()}).padding('top', 6)
-            .transaction(t => { t.animation = null; }).allowsHitTesting(false).transition(AnyTransition.opacity)
-          : null,
-        state.handsome ?
-          new VStack({spacing: 5}, () => [
-            new Text(state.gloryIcon + " " + T(state.gloryName)).font(display(25)).foregroundStyle(ink).lineLimit(1).minimumScaleFactor(0.6).padding('horizontal', 16).padding('vertical', 6)
-              .background(new LinearGradient({colors: [hex(state.gloryHex), gold], startPoint: 'top', endPoint: 'bottom'}), {in: new Capsule()}).shadow({color: hex(state.gloryHex), radius: 14}),
-            new Capsule().fill(Color.white.opacity(0.28)).frame({width: 150, height: 7}).overlay({alignment: 'leading'}, () => new Capsule().fill(gold).frame({width: max(7, 150 * state.handsomeLeft), height: 7})),
-          ])
-          .padding('top', 8).transition(AnyTransition.scale.combined({with: AnyTransition.opacity})).allowsHitTesting(false)
-          : null,
-        state.rush ? new Text(T("RUSH!")).font(display(34)).foregroundStyle(gold).shadow({color: accent, radius: 12}).padding('top', 4).transition(AnyTransition.scale.combined({with: AnyTransition.opacity})).allowsHitTesting(false) : null,
-        (() => {
-          const hint = state.hint;
-          return hint != null ?
-            new Text($webHint(hint)).font(display(26)).foregroundStyle(Color.white).lineLimit(1).minimumScaleFactor(0.5)
-              .padding('horizontal', 22).padding('vertical', 12)
-              .background(Color.black.opacity(0.55), {in: new Capsule()}).overlay(new Capsule().stroke(accent, {lineWidth: 2.5}))
-              .padding('horizontal', 16).padding('top', 34).transition(AnyTransition.scale({scale: 0.6}).combined({with: AnyTransition.opacity})).id(hint).allowsHitTesting(false)
-            : null;
-        })(),
-        (() => {                                                        // a move he has not found yet, the first time it can be done
-          const m = state.moveTip;
-          return m != null ? new StuntTipView({move: m, keys: $webInput.keys}).padding('top', state.hint == null ? 30 : 10).transition(AnyTransition.scale({scale: 0.7}).combined({with: AnyTransition.opacity})).allowsHitTesting(false) : null;
-        })(),
-        new VStack({spacing: 4}, () => [      // (web, his word 2026-12-07: "whenever there is text move them up, otherwise it blocks Bruce": under the top of the HUD now, not over him)
-          new ForEach(state.popups, p =>
-            new HStack({spacing: 8}, () => [
-              new Text(p.text).font(display(24)).foregroundStyle(p.points > 0 ? Color.white : p.points < 0 ? gold : new Color({red: 1, green: 0.4, blue: 0.4})),
-              p.points > 0 ? new Text(`+${p.points}`).font(display(24)).foregroundStyle(gold) : null,
-            ])
-            .shadow({color: Color.black.opacity(0.7), radius: 0, x: 2, y: 2})
-            .transition(AnyTransition.asymmetric({insertion: AnyTransition.scale({scale: 0.4}).combined({with: AnyTransition.opacity}), removal: AnyTransition.move({edge: 'top'}).combined({with: AnyTransition.opacity})}))
-          ),
-        ])
-        .frame({height: 110, alignment: 'top'}).padding('top', 8).allowsHitTesting(false),
+        ...(wide ? [] : centre()),
         new Spacer(),
       ]),
     ])
