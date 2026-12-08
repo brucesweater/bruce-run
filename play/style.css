@@ -100,6 +100,8 @@ kbd { display: inline-block; min-width: 1.5em; padding: 0 5px; margin: 0 1px; bo
    centred in the gutter beside the 430 px column, under the OPTIONS button. br-z125: a small phone-sized piece drawn 25% bigger. */
 html.sw-laptop .br-logo { transform: translateX(calc(-25vw / var(--sw-z, 1) - 107.5px)) translateY(48px) scale(0.72); transform-origin: 50% 0; }
 @media (max-aspect-ratio: 16/10) { html.sw-laptop .br-logo { transform: translateX(calc(-25vw / var(--sw-z, 1) - 107.5px)) translateY(60px) scale(0.86); } }
+/* Round 22: a short laptop window (1024x560): the title shrinks into the room between OPTIONS and the event pill (it was behind them). */
+@media (max-height: 610px) { html.sw-laptop .br-logo { transform: translateX(calc(-25vw / var(--sw-z, 1) - 107.5px)) translateY(54px) scale(0.52); } }
 html.sw-laptop .br-z125 { zoom: 1.25; }
 /* Round 10B: a list page laid out in two columns on a laptop (awards) */
 @media (orientation: landscape) and (min-width: 900px) {
@@ -108,3 +110,4 @@ html.sw-laptop .br-z125 { zoom: 1.25; }
 
 /* The after-run screen, shrunk to fit a short window (see $webFitOver in src/ui/Web.ui.js). */
 .over-fit { zoom: var(--over-z, 1); }
+.guide-fit { zoom: var(--guide-z, 1); }

@@ -5913,7 +5913,7 @@ class SCNView extends UIView {
   /** Canvas pixels per CSS pixel: the game's 1.1–1.75 "pixels per point" scaled onto the display, capped (see the reference). */
   get $pixelRatio() {
     const dpr = Math.min(globalThis.devicePixelRatio || 1, SCNView.$maxPixelRatio);
-    return dpr * Math.max(0.4, Math.min(1, this.$scale / 1.75)) * $SCNAuto.scale;
+    return dpr * ($SCNAuto.ratio > 0 ? $SCNAuto.ratio : Math.max(0.4, Math.min(1, this.$scale / 1.75)) * $SCNAuto.scale);
   }
   setNeedsDisplay() { this.$needsDraw = true; }
   $layout() {
@@ -6134,14 +6134,17 @@ class SCNView extends UIView {
 }
 SCNView.$maxPixelRatio = 1.5;
 /** Picture levels of $SCNAuto (an effector: $SCNQuality decides): 0 the iPhone look (SCNPost quality 2) · 1 bloom at half size,
- *  no depth of field, MSAA 2 · 2 also 85% of the pixels · 3 also no post targets and no backdrop blur in the UI · 4 also 70% of the pixels. */
+ *  no depth of field, MSAA 2 · 2 also 85% of the pixels · 3 also no post targets and no backdrop blur in the UI · 4 also 70% of the pixels.
+ *  Round 22, two sharp rungs for the 30 fps tier: 2.5 and 2.75 are level 3 (no post, no blur) drawn at 85% and 70% of the display's
+ *  own pixels (`ratio`, whatever the game's heat scale says). Level 3 on a Chromebook came to 56% (1.45 x 0.8 / 1.75 x 0.85): soft. */
 const $SCNAuto = {
-  level: 0, scale: 1,
+  level: 0, scale: 1, ratio: 0,
   set(level) {
     this.level = level;
     if (typeof SCNPost !== 'undefined') SCNPost.$quality = level === 0 ? 2 : level <= 2 ? 1 : 0;
     this.scale = level >= 4 ? 0.7 : level >= 2 ? 0.85 : 1;
-    if (typeof SwiftUIKit !== 'undefined') SwiftUIKit.quality = level >= 3 ? 0 : 1;
+    this.ratio = level === 2.5 ? 0.85 : level === 2.75 ? 0.7 : 0;
+    if (typeof SwiftUIKit !== 'undefined') SwiftUIKit.quality = level >= 2.5 ? 0 : 1;
   },
 };
 /** Machine tiers (an effector: $SCNQuality decides): tier 0 (fast: the iPhone look) · 1 (weak: reported thermal state fair → the
@@ -6183,7 +6186,10 @@ const $SCNPerf = {
 };
 /** ONE quality controller (web): a ladder of levels, each a machine tier ($SCNPerf), a picture level ($SCNAuto) and the game's
  *  own pace step (Game.fitToHeat reads $SCNQuality.pace; its keepPace no longer decides):
- *    0 [0,0,0] · 1 [0,1,0] · 2 [1,1,1] · 3 [1,2,1] · 4 [2,3,2] (30 fps) · 5 [2,4,3]
+ *    0 [0,0,0] · 1 [0,1,0] · 2 [1,1,1] · 3 [1,2,1] · 4 [2,2.5,2] · 5 [2,2.75,2] · 6 [2,3,2] · 7 [2,4,3]   (4-7 are 30 fps)
+ *  Round 22: rungs 4 and 5 are new (a sharper picture at 30 fps); a very weak machine still boots at the old picture (now 6) and
+ *  climbs only while frames stay steady. A step up is judged against the frame rate of the rung it goes to; a step up that fails
+ *  is taken back after one bad window, and the rung it failed on is remembered for 3 days ("webQualityFloor").
  *  While the city draws continuously (not at rest, not a door: gaps over 250 ms are left out), frames are counted 2 s at a time.
  *  Down one level: more than 20% of frames late (gap > 1.5 frames) in two windows running, or more than 45% in one - before the
  *  run turns into a slideshow. Up one level: 6 quiet windows running (12 s, under 4% late, loop work under 40% of the frame) and
@@ -6193,14 +6199,14 @@ const $SCNPerf = {
  *  30 fps). Re-read on the 'webQualityChanged' notification. `?perf=0|1|2` fixes levels 0/2/4; `?quality=fixed` keeps the start
  *  level; `?quality=N` fixes the picture level N (0-4) on top of the tier. */
 const $SCNQuality = {
-  LADDER: [[0, 0, 0], [0, 1, 0], [1, 1, 1], [1, 2, 1], [2, 3, 2], [2, 4, 3]],
+  LADDER: [[0, 0, 0], [0, 1, 0], [1, 1, 1], [1, 2, 1], [2, 2.5, 2], [2, 2.75, 2], [2, 3, 2], [2, 4, 3]], MAX: 7,
   level: -1, boot: 0, floor: 0, fixed: false, mode: 'auto', pace: 0, urlFixed: false, urlAuto: null, started: false,
   t: 0, n: 0, late: 0, work: 0, bad: 0, good: 0, quietUntil: 0, downAt: -1e9, upAt: -1e9, upFrom: -1, steps: [],
   start(bootTier) {
-    this.started = true; this.boot = [0, 2, 4][bootTier];
+    this.started = true; this.boot = [0, 2, 6][bootTier];
     const qs = typeof location !== 'undefined' ? new globalThis.URLSearchParams(location.search) : null;
     const perf = qs?.get('perf'), q = qs?.get('quality');
-    if (perf != null && perf !== '' && !isNaN(+perf)) { this.urlFixed = true; this.boot = [0, 2, 4][Math.max(0, Math.min(2, +perf | 0))]; }
+    if (perf != null && perf !== '' && !isNaN(+perf)) { this.urlFixed = true; this.boot = [0, 2, 6][Math.max(0, Math.min(2, +perf | 0))]; }
     if (q === 'fixed') this.urlFixed = true; else if (q != null && q !== '' && !isNaN(+q)) { this.urlFixed = true; this.urlAuto = Math.max(0, Math.min(4, +q | 0)); }
     this.readSetting(true);
     if (!this.$watch && typeof NotificationCenter !== 'undefined') {
@@ -6216,19 +6222,25 @@ const $SCNQuality = {
     if (!first && mode === this.mode) return;
     this.mode = mode;
     if (this.urlFixed) { this.fixed = true; if (first) this.apply(this.boot, 'url'); return; }
-    if (mode === 'high' || mode === 'balanced' || mode === 'saver') { this.fixed = true; this.apply({ high: 0, balanced: 2, saver: 5 }[mode], 'setting ' + mode); return; }
+    if (mode === 'high' || mode === 'balanced' || mode === 'saver') { this.fixed = true; this.apply({ high: 0, balanced: 2, saver: this.MAX }[mode], 'setting ' + mode); return; }
     this.fixed = false; this.floor = 0;
-    let saved = -1; try { saved = UserDefaults.standard.object({ forKey: 'webQualityLevel' }) != null ? UserDefaults.standard.integer({ forKey: 'webQualityLevel' }) : -1; } catch { }
-    const lv = Math.max(this.boot, Math.min(5, saved - 1));
-    this.apply(first ? lv : Math.max(this.boot, Math.min(this.level, 5)), first ? 'start' : 'setting auto');
+    let saved = -1; try { saved = UserDefaults.standard.object({ forKey: 'webQualityLevel2' }) != null ? UserDefaults.standard.integer({ forKey: 'webQualityLevel2' }) : -1; } catch { }
+    try {                                                                 // a rung that failed here in the last 3 days is not tried again
+      const f = UserDefaults.standard.object({ forKey: 'webQualityFloor' }) != null ? UserDefaults.standard.integer({ forKey: 'webQualityFloor' }) : 0, at = UserDefaults.standard.double({ forKey: 'webQualityFloorAt' });
+      if (f > 0 && Date.now() - at < 3 * 86400e3) this.floor = Math.min(this.MAX, f);
+    } catch { }
+    // The first launch starts at the boot guess. Later ones start where the last one settled if that was sharper than the guess
+    // (it climbed there), else one rung better than it settled, never above the guess (as before).
+    const lv = saved < 0 ? this.boot : saved < this.boot ? Math.max(saved, this.floor) : Math.max(this.boot, Math.min(this.MAX, saved - 1));
+    this.apply(first ? lv : Math.max(this.boot, Math.min(this.level, this.MAX)), first ? 'start' : 'setting auto');
   },
   apply(level, why) {
-    level = Math.max(0, Math.min(5, level));
-    const [tier, auto, pace] = this.LADDER[level], was = this.level;
+    level = Math.max(0, Math.min(this.MAX, level));
+    const [tier, auto, pace] = this.LADDER[level], was = this.level, sameTier = was >= 0 && this.LADDER[was][0] === tier;
     this.level = level; this.pace = pace;
     $SCNPerf.set(tier); $SCNAuto.set(this.urlAuto ?? auto);
     this.t = 0; this.n = 0; this.late = 0; this.work = 0; this.bad = 0; this.good = 0;
-    this.quietUntil = performance.now() + 3000;
+    this.quietUntil = performance.now() + (sameTier ? 1500 : 3000);      // (only the picture's size changed: nothing to compile)
     if (ProcessInfo.$heat !== tier) ProcessInfo.$setHeat(tier);      // (posts the thermal notification: the game's fitToHeat)
     else NotificationCenter.default.post({ name: ProcessInfo.thermalStateDidChangeNotification, object: null });   // (pace may have changed)
     for (const v of $SCNLoop.views) v.$sizeDirty = true;
@@ -6246,19 +6258,25 @@ const $SCNQuality = {
     const late = this.late / Math.max(1, this.n), w = this.work / Math.max(1, this.n);
     this.t = 0; this.n = 0; this.late = 0; this.work = 0;
     this.bad = late > 0.2 ? this.bad + 1 : 0;
-    this.good = late < 0.04 && w < 6.7 ?   // (40% of a 60 fps frame: room to draw the next level up at 60)
-       this.good + 1 : 0;
-    if ((this.bad >= 2 || late > 0.45) && this.level < 5) {
-      if (now - this.upAt < 10000 && this.upFrom >= 0) this.floor = Math.max(this.floor, this.upFrom);      // the level above failed: not again
+    // Room for the rung above? A rung of the same tier only draws more pixels (the graphics card's work, which only trying shows):
+    // the loop's own work just has to sit inside this frame, 75% of it. A rung of a faster tier halves the frame: 40% of a 60 fps frame.
+    const up = this.level > 0 ? this.LADDER[this.level - 1] : null, sameUp = up != null && up[0] === this.LADDER[this.level][0];
+    this.good = late < 0.04 && w < (sameUp ? 0.75 * budget : 400 / (up != null && up[0] >= 2 ? 30 : 60)) ? this.good + 1 : 0;
+    const trial = this.upFrom >= 0 && now - this.upAt < 12000;              // just stepped up: one bad window takes it back
+    if ((this.bad >= (trial ? 1 : 2) || late > 0.45) && this.level < this.MAX) {
+      if (trial) {                                                          // the level above failed: not again (and not for 3 days)
+        this.floor = Math.max(this.floor, this.upFrom);
+        try { UserDefaults.standard.set(this.floor, { forKey: 'webQualityFloor' }); UserDefaults.standard.set(Date.now(), { forKey: 'webQualityFloorAt' }); } catch { }
+      }
       this.downAt = now; this.upFrom = -1;
       this.apply(this.level + 1, `${Math.round(late * 100)}% of frames late`);
-      try { UserDefaults.standard.set(this.level, { forKey: 'webQualityLevel' }); } catch { }
+      try { UserDefaults.standard.set(this.level, { forKey: 'webQualityLevel2' }); } catch { }
       return;
     }
     if (this.good >= 6 && this.level > this.floor && now - this.downAt > 15000) {
       this.upAt = now; this.upFrom = this.level;
       this.apply(this.level - 1, `headroom: ${Math.round(late * 100)}% late, ${w.toFixed(1)} ms work`);
-      try { UserDefaults.standard.set(this.level, { forKey: 'webQualityLevel' }); } catch { }
+      try { UserDefaults.standard.set(this.level, { forKey: 'webQualityLevel2' }); } catch { }
     }
   },
 };
@@ -8489,8 +8507,8 @@ const $SW_ENV = {
 for (const k of ['textInputAutocapitalization', 'autocorrectionDisabled', 'keyboardType', 'submitLabel', 'contentTransition', 'symbolRenderingMode', 'preferredColorScheme',
   'environment', 'statusBarHidden', 'persistentSystemOverlays', 'defersSystemGestures', 'interactiveDismissDisabled', 'scrollContentBackground', 'scrollDisabled', 'scrollIndicators', 'help',
   'accessibilityLabel', 'accessibilityHidden', 'accessibilityElement', 'accessibilityAddTraits', 'accessibilityValue', 'accessibilityHint', 'coordinateSpace', 'transaction', 'imageScale',
-  'controlSize', 'textSelection', 'tag', 'layoutPriority', 'refreshable', 'contextMenu', 'swipeActions', 'searchable', 'navigationTitle', 'toolbar'])
-  if (!$SW_ENV[k]) $SW_ENV[k] = null;           // accepted, nothing to do on the web (tag and layoutPriority are read where needed)
+  'controlSize', 'textSelection', 'tag', 'refreshable', 'contextMenu', 'swipeActions', 'searchable', 'navigationTitle', 'toolbar'])
+  if (!$SW_ENV[k]) $SW_ENV[k] = null;           // accepted, nothing to do on the web (tag is read where needed; layoutPriority is a layout modifier since round 22: listed here it was skipped)
 /** Modifiers rendered by a component of their own (they split the chain). */
 const $SW_COMP = { transition: 1, animation: 1, id: 1, onAppear: 1, onDisappear: 1, onChange: 1, task: 1, onReceive: 1, onOpenURL: 1, alert: 1, sheet: 1, fullScreenCover: 1, modifier: 1, symbolEffect: 1 };
 
@@ -8736,7 +8754,8 @@ class Text extends View {
 function $swTextLimit(d, ctx) {
   const s = d.s, ll = ctx.ll;
   if (ll === 1) { s.whiteSpace = 'pre'; s.overflow = 'hidden'; s.textOverflow = 'ellipsis'; d.clip = true; if (d.grad) s.paddingRight = '0.08em'; }
-  else if (ll > 1) { s.display = '-webkit-box'; s.WebkitLineClamp = String(ll); s.WebkitBoxOrient = 'vertical'; s.overflow = 'hidden'; d.clip = true; }
+  else if (ll > 1) { s.display = '-webkit-box'; s.WebkitLineClamp = String(ll); s.WebkitBoxOrient = 'vertical'; s.overflow = 'hidden'; d.clip = true; if (ctx.it || $swFont(ctx)?.it) s.paddingRight = '0.1em'; }      // (round 22: a slanted letter's tail stands past the box: room for it, or the clip took the E off "SILHOUETTE")
+  if (ctx.msf != null && ctx.msf < 1 && ll > 1) s.overflowWrap = 'normal';      // (round 22: a long word shrinks to fit instead of splitting - "LONDR / ES", "SILHOUE / TTE CITY")
   if (ctx.msf != null && ctx.msf < 1) { d.a = Object.assign(d.a ?? {}, { ref: $swFitRef, 'data-msf': ctx.msf, 'data-fs': $swFont(ctx).size }); }
 }
 /** Text + Text: one text element with a span per part (each part's own text modifiers). */
@@ -8787,6 +8806,16 @@ function $swFitAll() {
     return Math.max(+el.dataset.msf, k * 0.995);
   });
   todo.forEach(([el], i) => { const fs = +el.dataset.fs; el.style.fontSize = (fs * scales[i]).toFixed(2) + 'px'; });
+  for (let pass = 0; pass < 2; pass++) {                                  // (round 22: one measure fell short for a long word in a display font - "SILHOUETT" lost its E: check again)
+    let again = false;
+    const more = todo.map(([el], i) => {
+      const w = el.clientWidth, sw = el.scrollWidth, msf = +el.dataset.msf;
+      if (!(sw > w + 0.5 && w > 0 && scales[i] > msf + 0.001)) return scales[i];
+      again = true; return Math.max(msf, scales[i] * (w / sw) * 0.99);
+    });
+    if (!again) break;
+    todo.forEach(([el], i) => { if (more[i] !== scales[i]) { scales[i] = more[i]; el.style.fontSize = (+el.dataset.fs * scales[i]).toFixed(2) + 'px'; } });
+  }
   todo.forEach(([el]) => { el.$fitKey = el.textContent + '|' + el.style.font + '|' + el.clientWidth + '|' + el.clientHeight; });
 }
 
@@ -8879,6 +8908,8 @@ class Image extends View {
     if (this.$res) {
       s.width = '100%'; s.height = '100%'; fx = $SW_H | $SW_V;
       if (this.$mode === 'fill') s.objectFit = 'cover'; else if (this.$mode === 'fit') s.objectFit = 'contain';
+      const r = typeof this.$ratio === 'number' ? this.$ratio : this.$ratio?.width > 0 && this.$ratio?.height > 0 ? this.$ratio.width / this.$ratio.height : null;
+      if (r > 0) { s.height = 'auto'; s.aspectRatio = String(r); fx = $SW_H; }      // (round 22: aspectRatio(1) was dropped, and a picture in a grid cell with no height of its own came out 0 px tall: the shop's ICONS tab)
     } else { s.width = sz.width + 'px'; s.height = sz.height + 'px'; fixed = true; }
     const d = src ? $swD('img', s, null, fx) : $swD('div', s, null, fx);
     if (src) d.a = { src, draggable: false, alt: '' };
@@ -15820,7 +15851,8 @@ extend(Game, class {
   setLeaderboard(on) { this.leaderboardOpen = on; this.state.leaderboard = on; if (on) { this.setCloseUp(false); } Sound.shared.play(SFX.tap); this.fitToHeat(); }
   /// A mini game on screen covers the city, so the city is hardly drawn while it is (its frames go to the game).
   miniPlaying(on) { this.miniOn = on; this.fitToHeat(); }
-  setMiniGames(on) { this.miniOpen = on; this.state.miniGames = on; if (on) { this.setCloseUp(false); } Sound.shared.play(SFX.tap); this.fitToHeat(); }
+  setMiniGames(on) { this.miniOpen = on; this.state.miniGames = on; if (on) { this.setCloseUp(false); Assets.preload([`card${this.state.theme}.jpg`]).catch(() => {}); }      // (web, round 22: the mini games' backdrop, fetched as the list opens, so no game starts on a blank sky)
+    Sound.shared.play(SFX.tap); this.fitToHeat(); }
   /// OPTIONS (Corners.swift) open or shut.
   setOptions(on) { this.state.options = on; Sound.shared.play(SFX.tap); DispatchQueue.main.async(() => { this.fitToHeat(); }); }
   /// His name for the world leaderboard: asked once, when he first comes to the menu after the guide, and again whenever he likes.
@@ -31931,7 +31963,7 @@ class World extends SwiftObject {
   }
   /// One to three real things against the parapet: air-conditioners, bins, gas bottles, crates, potted plants, a bench.
   clutter(sec, {side: s, x, y, z} = {}) {
-    const pool = Models.clutter(this.place);
+    const pool = Models.clutter(this.place).filter(n => Models.has(n));      // (web, round 22: only the models the website has fetched - it left these spots bare, 2 roof slots in 9; now they get the hand-built things below)
     if (pool.isEmpty) { this.prop(sec, Dice.int([0, 3]), {side: s, x: x, y: y, z: z}); return; }       // a city with nothing real on its roofs (the Starry Night: all painted) has more of its own instead
     let dz = 0;
     for (let _i = 0, _n = Dice.int([1, 3]); _i < _n; _i++) {
@@ -39949,7 +39981,8 @@ class WebTour extends View {
           new Spacer(),
           !last ? new Button({label: () => new Text(T("SKIP")).font(Font.system({size: 13, weight: 'black', design: 'rounded'})).tracking(2).foregroundStyle(Color.white.opacity(0.8))
             .padding('horizontal', 14).frame({height: 44}).contentShape(new Rectangle())}, () => { Sound.shared.play(SFX.tap); this.web.finishTour(); }).buttonStyle(new Press()) : null,
-        ]),
+        ])
+        .padding('top', SwiftUIKit.laptop && typeof innerHeight !== 'undefined' && innerHeight < 620 ? 12 : 0),      // (round 22: on a short window SKIP touched the BEST pill above it)
         new VStack({alignment: 'leading', spacing: 14}, () => this.page(p))
           .padding(20).frame({maxWidth: Infinity, alignment: 'leading'})
           .background(Color.black.opacity(0.35), {in: new RoundedRectangle({cornerRadius: 26})})
@@ -40078,12 +40111,17 @@ class WebOptions extends View {
 /// (web, his word 2026-12-07: "after the run the menu bar is too far under, you cannot see it on a Chromebook")
 /// The after-run column (class `over-fit`, GameOverView) is shrunk to fit a window too short for all its rows, so RUN AGAIN and MENU
 /// are never under the bottom edge. The scale goes in `--over-z` on <html> (rule in src/web/style.css); 1 when everything fits.
-function $webFitOver() {
+function $webFitOver() { $webFitter($webFitOver, '.over-fit', '--over-z'); }
+/// (web, round 22) The first-launch guide's pages (class `guide-fit`, OnboardingView) the same way: on a Chromebook window the
+/// worlds page ran under NEXT and its last card could not be reached. The page coming in (the last one in the page) is measured.
+function $webFitGuide() { $webFitter($webFitGuide, '.guide-fit', '--guide-z'); }
+/// A column shrunk to fit its window: `sel` picks it (the last one, if two are there for a moment), its scale goes in `prop` on <html>.
+function $webFitter(W, sel, prop) {
   if (typeof document === 'undefined' || typeof requestAnimationFrame === 'undefined') return;
-  const de = document.documentElement, W = $webFitOver;
+  const de = document.documentElement;
   const fit = () => {
-    const el = document.querySelector('.over-fit');
-    if (el == null) { de.style.removeProperty('--over-z'); return; }
+    const all = document.querySelectorAll(sel), el = all.length ? all[all.length - 1] : null;
+    if (el == null) { de.style.removeProperty(prop); W.el = null; return; }
     if (W.el !== el) {                                      // a new results screen: watch its rows and the window
       W.ro?.disconnect(); W.mo?.disconnect(); W.el = el;
       if (typeof ResizeObserver !== 'undefined') { W.ro = new ResizeObserver(() => fit()); W.ro.observe(el); for (const k of el.children) W.ro.observe(k); }
@@ -40096,7 +40134,7 @@ function $webFitOver() {
     const zNow = parseFloat(cs.zoom) || 1, have = el.clientHeight;
     if (!(need > 0) || !(have > 0)) return;
     const z = Math.round(1000 * Math.max(0.55, Math.min(1, zNow * have / need))) / 1000;      // (rows and column are measured in the same pixels, whatever the zoom above them)
-    if (Math.abs(z - zNow) > 0.004) { if (z >= 0.999) de.style.removeProperty('--over-z'); else de.style.setProperty('--over-z', String(z)); }
+    if (Math.abs(z - zNow) > 0.004) { if (z >= 0.999) de.style.removeProperty(prop); else de.style.setProperty(prop, String(z)); }
   };
   requestAnimationFrame(fit);
 }
@@ -40107,7 +40145,7 @@ function $webFitOver() {
 const $Save = {
   PREFIX: 'BRUCE1-',
   /** Kept per computer, never moved: the picture quality that suits this machine, the first-visit tour. */
-  DEVICE: new Set(['webQuality', 'webQualityLevel', 'webTourDone']),
+  DEVICE: new Set(['webQuality', 'webQualityLevel', 'webQualityLevel2', 'webQualityFloor', 'webQualityFloorAt', 'webTourDone']),
   /** A value bigger than this (its JSON) stays out of a code (pictures, blobs), and the summary names it. */
   BIG: 24 * 1024,
   /** Internal keys that are moved anyway (the app icon he picked). */
@@ -40537,6 +40575,7 @@ class OnboardingView extends View {
   constructor({game, state} = {}) { super(); this.game = game; this.state = state; }
 
   get body() {
+    $webFitGuide();
     return new ZStack(() => [
       new AuroraBackground(),
       new VStack({spacing: 0}, () => [
@@ -40602,7 +40641,7 @@ class OnboardingView extends View {
       new Text(fmt(T("Help him escape across %d worlds."), Theme.picks.count)).font(Font.system({size: 16, weight: 'heavy', design: 'rounded'})).foregroundStyle(Color.white).multilineTextAlignment('center').padding('horizontal', 30)
         .opacity(this.shown ? 1 : 0).offset({y: this.shown ? 0 : 16}).animation(Animation.easeOut({duration: 0.4}).delay(0.5), {value: this.shown}),
       new Spacer({minLength: 4}),
-    ]);
+    ]).webClass('guide-fit');      // (web, round 22: shrunk to fit a short window, $webFitGuide)
   }
   get pin() {
     return new Circle().fill(new RadialGradient({colors: [new Color({red: 1, green: 0.45, blue: 0.4}), new Color({red: 0.6, green: 0.05, blue: 0.05})], center: new UnitPoint({x: 0.35, y: 0.35}), startRadius: 1, endRadius: 8}))
@@ -40626,7 +40665,7 @@ class OnboardingView extends View {
       ])
       .padding('horizontal', 20).opacity(this.shown ? 1 : 0).offset({y: this.shown ? 0 : 20}),
       new Spacer({minLength: 4}),
-    ]);
+    ]).webClass('guide-fit');      // (web, round 22: shrunk to fit a short window, $webFitGuide)
   }
   // page 2: what coins buy
   get coinsPage() {
@@ -40648,7 +40687,7 @@ class OnboardingView extends View {
       ])
       .padding('horizontal', 20),
       new Spacer({minLength: 4}),
-    ]);
+    ]).webClass('guide-fit');      // (web, round 22: shrunk to fit a short window, $webFitGuide)
   }
   // page 3: the two kinds of place - a double city and how to switch it, a world with its own twist - and the doors between them
   get worldsPage() {
@@ -40672,7 +40711,7 @@ class OnboardingView extends View {
       ])
       .padding('horizontal', 20),
       new Spacer({minLength: 4}),
-    ]);
+    ]).webClass('guide-fit');      // (web, round 22: shrunk to fit a short window, $webFitGuide)
   }
   /// The places to pick from: double cities and single ones taken in turn, so the two kinds sit side by side.
   get pickable() {
@@ -40974,7 +41013,11 @@ class PairPostcard extends View {
         new LinearGradient({colors: [Color.clear, Color.black.opacity(0.75)], startPoint: 'center', endPoint: 'bottom'}).allowsHitTesting(false),
         new VStack(() => [
           new Spacer(),
-          new HStack({alignment: 'bottom'}, () => [this.name(this.a), new Spacer({minLength: 6}), this.name(this.b, {trailing: true})]).padding(10),
+          new HStack({alignment: 'bottom'}, () => {      // (web, round 22: the shorter name keeps its size and the long one wraps - "LONDRES" beside "A TRAVÉS DEL TIEMPO" was cut to "LONDRE")
+            const la = T(Theme.all[this.a].name).length, lb = T(Theme.all[this.b].name).length, keep = x => x.layoutPriority(1);
+            const na = this.name(this.a), nb = this.name(this.b, {trailing: true});
+            return [la < lb && la <= 10 ? keep(na) : na, new Spacer({minLength: 6}), lb < la && lb <= 10 ? keep(nb) : nb];
+          }).padding(10),
         ]),
         (() => { const c = this.chosen; return c != null ? new Slant({left: c === this.a}).stroke(gold, {lineWidth: 4}) : null; })(),
         new Text("×").font(display(22)).foregroundStyle(Color.white).shadow({color: Color.black.opacity(0.7), radius: 3}).position({x: w * 0.5, y: 18}),
@@ -41003,7 +41046,7 @@ class PairPostcard extends View {
     .saturation(this.locked ? 0.15 : 1).brightness(this.locked ? -0.12 : this.chosen != null && this.chosen !== i ? -0.18 : 0);
   }
   name(i, {trailing = false} = {}) {      // (two lines when it must: "SILHOUETTE CITY" beside "NEW YORK" was cut to "SILHOUETTE C…")
-    return new HStack({spacing: 4}, () => [new Text(Theme.all[i].icon).font(Font.system({size: 15})), new Text(T(Theme.all[i].name)).font(display(13)).foregroundStyle(Color.white).lineLimit(2).multilineTextAlignment(trailing ? 'trailing' : 'leading').minimumScaleFactor(0.6)]);
+    return new HStack({spacing: 4}, () => [new Text(Theme.all[i].icon).font(Font.system({size: 15})), new Text(T(Theme.all[i].name)).font(display(13)).foregroundStyle(Color.white).lineLimit(2).multilineTextAlignment(trailing ? 'trailing' : 'leading').minimumScaleFactor(0.45)]);      // (web, round 22: 0.45 - a long word now shrinks instead of splitting, and "SILHOUETTE", "LONDRES" needed a little more room)
   }
 }
 /// One half of a paired postcard: the left side of a slanted cut, or the right.
