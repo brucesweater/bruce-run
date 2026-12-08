@@ -4082,6 +4082,7 @@ class SCNNode {
   removeFromParentNode() { if (this.$parent) this.$detachFromParent(false); }
   $detachFromParent(keepRealized) {
     const p = this.$parent, i = p.$kids.indexOf(this);
+    if (keepRealized && this.$bat) $scnBatchTouch(this);                  // (round 25 review: moved to another parent while merged - its merged copy would have stayed behind at the old place)
     if (i >= 0) p.$kids.splice(i, 1);
     this.$parent = null;
     if (this.$obj !== null) { if (keepRealized) this.$obj.removeFromParent(); else $scnUnrealize(this); }
@@ -6198,7 +6199,7 @@ const $SCNPerf = {
  *  run turns into a slideshow. Up one level: 6 quiet windows running (12 s, under 4% late, loop work under 40% of the frame) and
  *  15 s since the last step down; an up step that fails within 10 s is not tried again this launch. 3 s after any step are ignored.
  *  The level reached is kept (UserDefaults "webQualityLevel"); the next launch starts one level better (never above the boot guess).
- *  Settings: UserDefaults "webQuality" = auto (default) | high (level 0, fixed) | balanced (2, fixed) | saver (5, fixed: lowest tier,
+ *  Settings: UserDefaults "webQuality" = auto (default) | high (level 0, fixed) | balanced (2, fixed) | saver (the last level, fixed: lowest tier,
  *  30 fps). Re-read on the 'webQualityChanged' notification. `?perf=0|1|2` fixes levels 0/2/4; `?quality=fixed` keeps the start
  *  level; `?quality=N` fixes the picture level N (0-4) on top of the tier. */
 const $SCNQuality = {
@@ -6234,8 +6235,8 @@ const $SCNQuality = {
     } catch { }
     // The first launch starts at the boot guess. Later ones start where the last one settled if that was sharper than the guess
     // (it climbed there), else one rung better than it settled, never above the guess (as before).
-    const lv = saved < 0 ? this.boot : saved < this.boot ? Math.max(saved, this.floor) : Math.max(this.boot, Math.min(this.MAX, saved - 1));
-    this.apply(first ? lv : Math.max(this.boot, Math.min(this.level, this.MAX)), first ? 'start' : 'setting auto');
+    const lv = Math.max(this.floor, saved < 0 ? this.boot : saved < this.boot ? saved : Math.max(this.boot, Math.min(this.MAX, saved - 1)));
+    this.apply(first ? lv : Math.max(this.boot, this.floor, Math.min(this.level, this.MAX)), first ? 'start' : 'setting auto');
   },
   apply(level, why) {
     level = Math.max(0, Math.min(this.MAX, level));
@@ -6267,7 +6268,10 @@ const $SCNQuality = {
     this.good = late < 0.04 && w < (sameUp ? 0.75 * budget : 400 / (up != null && up[0] >= 2 ? 30 : 60)) ? this.good + 1 : 0;
     const trial = this.upFrom >= 0 && now - this.upAt < 12000;              // just stepped up: one bad window takes it back
     if ((this.bad >= (trial ? 1 : 2) || late > 0.45) && this.level < this.MAX) {
-      if (trial) {                                                          // the level above failed: not again (and not for 3 days)
+      // It also failed if it held the 12 s but fell within 90 s, twice: without this the ladder swings between two rungs all run.
+      const swung = !trial && this.upFrom >= 0 && now - this.upAt < 90000 && (this.swing = (this.swing | 0) + 1) >= 2;
+      if (trial || swung) {                                                 // the level above failed: not again (and not for 3 days)
+        this.swing = 0;
         this.floor = Math.max(this.floor, this.upFrom);
         try { UserDefaults.standard.set(this.floor, { forKey: 'webQualityFloor' }); UserDefaults.standard.set(Date.now(), { forKey: 'webQualityFloorAt' }); } catch { }
       }
@@ -6347,7 +6351,7 @@ function $scnBatchPump() {
   const now = SCNFrame.time;
   for (let i = 0; i < q.length; i++) {
     const n = q[i];
-    if (n.$obj === null && !n.$parent) { q.splice(i, 1); i--; n.$batchQ = false; continue; }      // gone before it was batched
+    if (n.$obj === null && (!n.$parent || now - n.$batchAt > 30)) { q.splice(i, 1); i--; n.$batchQ = false; continue; }      // gone before it was batched (round 25 review: or never realized in 30 s - an ancestor was taken away)
     if (n.$obj === null || now - n.$batchAt < (n.$batchTries ? B.retryAge : B.minAge)) continue;
     q.splice(i, 1); n.$batchQ = false;
     const t0 = performance.now(); $scnBatchBuild(n); const d = performance.now() - t0; B.ms += d; if (d > B.maxMs) B.maxMs = d;
@@ -6499,7 +6503,10 @@ function $scnBatchMerge(p, so) {
 function $scnUnbatch(bat, why) {
   if (!bat || bat.dead) return; bat.dead = true; if (why !== 'gone') $SCNBatch.broken++;
   for (const o of bat.objs) { o.removeFromParent(); o.geometry.dispose(); }
-  for (const mesh of bat.meshes.keys()) { mesh.$bat = null; if (mesh.$node && mesh.$node.$mesh === mesh) mesh.visible = true; }
+  for (const mesh of bat.meshes.keys()) {
+    mesh.$bat = null; if (mesh.$node && mesh.$node.$mesh === mesh) mesh.visible = true;
+    for (let o = mesh.parent, i = 0; o && i < 9; o = o.parent, i++) { const nn = o.$node; if (nn && nn.$parent === bat.sec) { nn.$batFull = null; break; } }      // (round 25 review: the kid may be marked full by a LATER chunk; its meshes from this one are plain again)
+  }
   const s = bat.sec; if (s.$bats) { const i = s.$bats.indexOf(bat); if (i >= 0) s.$bats.splice(i, 1); }
   for (const n of bat.nodes) if (n.$bat === bat) { let other = null; if (s.$bats) for (const x of s.$bats) if (!x.dead && x.nodes.has(n)) { other = x; break; } n.$bat = other; }      // (round 24: a node may stand in several chunks)
   if (why === 'gone' || s.$obj === null) return;
@@ -6510,7 +6517,10 @@ function $scnUnbatch(bat, why) {
  *  build. Before, such a mesh joined only when its chunk fell apart - which the moving buildings saw to every few seconds. */
 function $scnBatchFresh(n) {
   if ($SCNBatch.off) return;
-  for (let a = n, i = 0; a && i < 8; a = a.$parent, i++) if (a.$batFull) { a.$batFull = null; const sec = a.$parent; if (sec) { sec.$batchIdle = 0; $scnBatchAgain(sec, $SCNBatch.again); } return; }
+  for (let a = n, i = 0; a && i < 8; a = a.$parent, i++) {
+    if (a.$batFull) { a.$batFull = null; const sec = a.$parent; if (sec) { sec.$batchIdle = 0; $scnBatchAgain(sec, $SCNBatch.again); } return; }
+    if (a.$bats || a.$batNone) { a.$batchIdle = 0; $scnBatchAgain(a, $SCNBatch.again); return; }      // (round 25 review: a kid added after the section's last build)
+  }
 }
 /** Round 24. Node-side hook: node `n` is about to MOVE (its transform only). If it is one of its section's own kids - a building of
  *  the scenery stood up again ahead, about 5 a second - it stays in its chunk: next frame its vertices are written again in place
@@ -6531,13 +6541,15 @@ function $scnBatchRebake() {
   const M = $SCNBatch.$M ??= new THREE.Matrix4(), N = $SCNBatch.$N ??= new THREE.Matrix3();
   for (const sec of S) {
     const moved = sec.$batMoved; sec.$batMoved = null; const so = sec.$obj; if (!moved || !so || !sec.$bats) continue;
+    let flipped = null;
     for (const b of sec.$bats) {
       if (b.dead) continue;
       for (const [mesh, recs] of b.recs) {
         if (!b.meshes.has(mesh)) continue;                                // (it has left the chunk)
-        let under = false; for (let o = mesh.parent; o && o !== so; o = o.parent) if (o.$node && moved.has(o.$node)) { under = true; break; }
+        let under = null; for (let o = mesh.parent; o && o !== so; o = o.parent) if (o.$node && moved.has(o.$node)) { under = o.$node; break; }
         if (!under) continue;
         M.copy(mesh.matrix); for (let o = mesh.parent; o && o !== so; o = o.parent) M.premultiply(o.matrix);
+        if (!(M.determinant() > 0)) { (flipped ??= new Set()).add(under); continue; }      // (round 25 review: mirrored now - its winding would be wrong in the merged mesh)
         const e = M.elements; N.getNormalMatrix(M); const n = N.elements;
         for (const r of recs) {
           const g = r.o.geometry, pa = g.attributes.position, na = g.attributes.normal, pos = pa.array, nor = na ? na.array : null;
@@ -6554,6 +6566,7 @@ function $scnBatchRebake() {
         }
       }
     }
+    if (flipped) for (const fn of flipped) { fn.$bat ??= sec.$bats.find(x => !x.dead) ?? null; if (fn.$bat) $scnBatchTouch(fn); }
     $SCNBatch.rebaked = ($SCNBatch.rebaked ?? 0) + moved.size;
   }
   S.clear();
@@ -11209,7 +11222,7 @@ statics(Achievement, { all: () => {
     new Achievement({id: "runs100", title: "ADDICTED", detail: "Play 100 runs", icon: "infinity", goal: 100, reward: 1000, progress: stat(Stat.runs)}),
     new Achievement({id: "word1", title: "B-R-U-C-E", detail: "Spell BRUCE in a run", icon: "textformat.abc", goal: 1, reward: 100, progress: stat(Stat.wordsInRun)}),
     new Achievement({id: "word3", title: "LEGENDARY SPELLER", detail: "Spell all three words in one run", icon: "character.book.closed.fill", goal: 3, reward: 500, progress: stat(Stat.wordsInRun)}),
-    new Achievement({id: "x5", title: "RUSH HOUR", detail: "Reach a ×5 multiplier", icon: "multiply.circle.fill", goal: 5, reward: 100, progress: stat(Stat.bestMult)}),
+    new Achievement({id: "x5", title: "RUSH HOUR", detail: "Fill the RUSH meter to the top", icon: "multiply.circle.fill", goal: 5, reward: 100, progress: stat(Stat.bestMult)}),
     new Achievement({id: "doors5", title: "CITY HOPPER", detail: "Go through 5 city doors", icon: "door.left.hand.open", goal: 5, reward: 200, progress: stat(Stat.doors)}),
     new Achievement({id: "cities", title: "WORLD TOUR", detail: "Run in every city", icon: "globe.asia.australia.fill", goal: Theme.picks.count, reward: 5000, progress: () => new Set(Records.seen(Stat.cities).map(c => Theme.city(c)).filter(c => Theme.picks.contains(c))).count}),      // (the cities only: not the Last Run's world)
     new Achievement({id: "realms", title: "OTHER WORLDS", detail: "Visit Heaven, Hell and Bruce's own world", icon: "sparkles", goal: 3, reward: 800, progress: stat(Stat.realms)}),
@@ -17811,7 +17824,8 @@ extend(Game, class {
     this.shown = tup({score: -1, orbs: -1, mult: 0, flow: -1, rush: false, hint: null});
     this.applyTimeOfDay(0);
     this.ui(s => { s.logo = false; s.newBest = false; s.popups = []; s.hint = null; s.moveTip = null; s.score = 0; s.orbs = 0; s.mult = 1; s.flow = 0; s.rush = false; s.letters = 0; s.powers = []; s.danger = false; s.handsome = false; s.looks = Runner.maxLooks;
-         s.metres = 0; s.doorIn = -1; s.ticker.headline = "0"; s.ticker.metres = 0; s.ticker.orbs = 0; s.ticker.kmh = 0; });
+         s.metres = 0; s.doorIn = -1; s.ticker.headline = "0"; s.ticker.metres = 0; s.ticker.orbs = 0; s.ticker.kmh = 0; s.chain = 0; });
+    this.lastChain = 0; $webTick.write('br-tk-head', "0 m"); $webTick.write('br-tk-orbs', "0");      /* (web: the counters are written straight to the page in a run) */
     this.go(Phase.starting);
   }
 
@@ -18994,7 +19008,7 @@ extend(Game, class {
       s.runsDone = runsNow;
       if (!opened.isEmpty) { this.toastNow("🔓 " + T("NEW") + ": " + opened.map(x => T(x.name)).joined_separator(" · ")); Sound.shared.play(SFX.legend, {volume: 0.6}); }
     });
-    this.daily(Daily.Kind.coins, orbs);      // (daily() does nothing in practice) this.daily(Daily.Kind.coinsDay, orbs); this.daily(Daily.Kind.runs); this.daily(Daily.Kind.words, this.runner.wordsDone);      // and for today's challenges: distance by Fast Mode counts only for its own one
+    this.daily(Daily.Kind.coins, orbs); this.daily(Daily.Kind.coinsDay, orbs); this.daily(Daily.Kind.runs); this.daily(Daily.Kind.words, this.runner.wordsDone);      // (daily() does nothing in practice) and for today's challenges: distance by Fast Mode counts only for its own one
     if (this.fastRun) { this.daily(Daily.Kind.fastFar, metres); }
     else { const m = Int(this.runner.distance - this.cityFrom); this.daily(Daily.Kind.cityRun, m, {place: Theme.current.place}); this.daily(Daily.Kind.cityDay, m, {place: Theme.current.place}); this.daily(Daily.Kind.runFar, metres); this.daily(Daily.Kind.dayDistance, metres); this.daily(Daily.Kind.score, score); }
     Records.best(Stat.wordsInRun, this.runner.wordsDone); Records.best(Stat.bestMult, this.runBestMult); Records.best(Stat.longestRun, Int(this.runTime));
@@ -20548,6 +20562,7 @@ statics(Loc, {
     ["LEGENDARY SPELLER", ["拼写传奇", "伝説のスペラー", "전설의 철자왕", "DELETREADOR LEGENDARIO"]],
     ["RUSH HOUR", ["高峰时刻", "ラッシュアワー", "러시 아워", "HORA PUNTA"]],
     ["Reach a ×5 multiplier", ["倍数达到 ×5", "×5倍に到達", "×5 배수 달성", "Llega a un multiplicador ×5"]],
+    ["Fill the RUSH meter to the top", ["把冲刺能量条充满", "ラッシュメーターを満タンにする", "러시 게이지를 가득 채우기", "Llena el medidor RUSH hasta arriba"]],
     ["CITY HOPPER", ["城市穿梭者", "シティホッパー", "도시 여행자", "SALTACIUDADES"]],
     ["Go through 5 city doors", ["穿过 5 扇城市门", "シティドアを5回くぐる", "도시 문 5번 통과", "Cruza 5 puertas de ciudad"]],
     ["WORLD TOUR", ["环游世界", "世界一周", "세계 일주", "GIRA MUNDIAL"]],
@@ -22267,7 +22282,7 @@ class Paparazzi {
     }
   }
   step(now, sz) {
-    this.size = sz; Paparazzi.$wide = miniWide(sz);
+    this.size = sz; { const w = miniWide(sz); if (w !== Paparazzi.$wide) { Paparazzi.$wide = w; const n = Paparazzi.cols * Paparazzi.rows; this.pops.removeAll_where(p => p.window >= n); } }      /* (web: the grid changes with the window; faces past its end go) */
     for (let i = 0, n = this.clock.steps(now); i < n; i++) this.tick(StepClock.dt);
   }
   tick(dt) {
@@ -38879,7 +38894,6 @@ class StuntTipView extends View {
           new Text(T("NEW MOVE")).font(Font.system({size: 10, weight: 'black', design: 'rounded'})).tracking(2).foregroundStyle(gold),
           new Text(T(this.move.name)).font(display(22)).foregroundStyle(Color.white),
         ]),
-        new Text(`+${this.move.points}`).font(Font.system({size: 15, weight: 'black', design: 'rounded'})).foregroundStyle(gold).padding('leading', 4),
       ]),
       new Text($webHint(T(this.move.how))).font(Font.system({size: 14, weight: 'bold', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.92)).multilineTextAlignment('center'),
     ])
@@ -38901,7 +38915,7 @@ class MovesCard extends View {
             new Image({systemName: m.icon}).font(Font.system({size: 16, weight: 'black'})).foregroundStyle(done ? ink : Color.white).frame({width: 34, height: 34})
               .background(done ? new AnyShapeStyle(gold) : new AnyShapeStyle(Color.white.opacity(0.12)), {in: new RoundedRectangle({cornerRadius: 9})}),
             new VStack({alignment: 'leading', spacing: 2}, () => [
-              new HStack({spacing: 6}, () => [new Text(T(m.name)).font(Font.system({size: 14, weight: 'black', design: 'rounded'})).foregroundStyle(Color.white), new Text(`+${m.points}`).font(Font.system({size: 12, weight: 'heavy', design: 'rounded'})).foregroundStyle(gold)]),
+              new HStack({spacing: 6}, () => [new Text(T(m.name)).font(Font.system({size: 14, weight: 'black', design: 'rounded'})).foregroundStyle(Color.white)]),
               new Text($webHint(T(m.how))).font(Font.system({size: 12, weight: 'semibold', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.75)).fixedSize({horizontal: false, vertical: true}),
             ]),
             new Spacer({minLength: 0}),
@@ -39929,6 +39943,12 @@ const $WEB_APP_URL = 'https://apps.apple.com/app/id6827835863';
  *  Returns false when the view must render after all (not on the page yet, or the number of digits changed: its box has a set width). */
 const $webTick = {
   els: {}, len: {},
+  /** Run start: the page may still show the last run's number where the framework believes its own last text is there. */
+  write(cls, text) {
+    const el = typeof document !== 'undefined' ? document.querySelector('.' + cls) : null, t = el && el.firstChild;
+    if (t && t.nodeType === 3 && el.childNodes.length === 1 && t.data !== text) t.data = text;
+    this.els[cls] = null;
+  },
   set(ticker, key, cls, value, text) {
     let el = this.els[cls];
     if (!el || !el.isConnected) { el = typeof document !== 'undefined' ? document.querySelector('.' + cls) : null; this.els[cls] = el; this.len[cls] = el ? String(ticker.$pub[key]).length : -1; }
