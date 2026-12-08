@@ -3942,7 +3942,7 @@ class SCNNode {
   /** Writes the transform through to THREE (only when realized). */
   $dirty() {
     const o = this.$obj; if (o === null) return;
-    if (this.$bat) $scnBatchTouch(this);
+    if (this.$bat && !$scnBatchMoved(this)) $scnBatchTouch(this);      // (round 24: a section's own kid that only moves stays merged, written again in place)
     $scnLocal(this, o.matrix); o.matrixWorldNeedsUpdate = true;
   }
 
@@ -4305,6 +4305,7 @@ function $scnBuildMesh(n) {
     }
   }
   n.$obj.add(mesh); n.$mesh = mesh;
+  $scnBatchFresh(n);                                                     // (round 24: a mesh that arrives after its section's chunk was built joins the next one)
   g.$users.add(n);
   $scnSubscribe(n);
 }
@@ -6334,13 +6335,14 @@ const $SCNLoop = {
 // mirrored nodes, skinned/dynamic/line geometry are left alone.
 
 if (typeof location !== 'undefined' && new globalThis.URLSearchParams(location.search).get('batch') === '0') $SCNBatch.off = true;      // (`?batch=0`: both off, to compare)
-Object.assign($SCNBatch, { q: [], minAge: 0.35, retryAge: 1.0, quiet: 1.5, chunkVerts: 12000, maxPieces: 4000, built: 0, broken: 0, ms: 0, maxMs: 0 });
+Object.assign($SCNBatch, { q: [], minAge: 0.35, retryAge: 1.0, quiet: 1.5, chunkVerts: 12000, maxPieces: 4000, again: 1.0, movedSecs: new Set(), built: 0, broken: 0, ms: 0, maxMs: 0 });
 
 /** Game seam: a section of course has been laid below `node` (World.spawnSection & co). */
 function $scnBatchLater(node) { if (!node || node.$batchQ) return; node.$batchQ = true; node.$batchAt = SCNFrame.time; $SCNBatch.q.push(node); }
 
 /** Every frame (SCNFrame hook): build at most one section's batch whose section is realized and old enough. */
 function $scnBatchPump() {
+  $scnBatchRebake();
   const B = $SCNBatch, q = B.q; if (!q.length || B.off) return;
   const now = SCNFrame.time;
   for (let i = 0; i < q.length; i++) {
@@ -6406,32 +6408,54 @@ function $scnBatchBuild(sec) {
   const kids = sec.$kids;
   for (let i = 0; i <= kids.length; i++) {
     const k = kids[i];
-    if (k) { if (k.$bat && !k.$bat.dead) continue; walk({ $kids: [k] }, 0); kidsIn.push(k); }
+    if (k) {
+      if (k.$batFull && !k.$batFull.dead) continue;                       // (round 24: only a kid with nothing left to merge is passed over; see $scnBatchOpen)
+      walk({ $kids: [k] }, 0); kidsIn.push(k);
+    }
     if (verts >= B.chunkVerts || (!k && pieces.size)) {
-      $scnBatchChunk(sec, so, pieces, kidsIn); pieces = new Map(); kidsIn = []; verts = 0;
+      const made = $scnBatchChunk(sec, so, pieces, kidsIn);
+      for (const kk of kidsIn) if (!$scnBatchOpen(kk)) kk.$batFull = made ?? (sec.$batNone ??= { dead: false });
+      pieces = new Map(); kidsIn = []; verts = 0;
       if (k && i + 1 < kids.length && !sec.$batchQ) { sec.$batchQ = true; sec.$batchAt = -1e9; B.q.unshift(sec); return; }      // one chunk a frame: the rest next frame
     }
   }
+  for (const kk of kidsIn) if (!$scnBatchOpen(kk)) kk.$batFull = sec.$batNone ??= { dead: false };      // (walked, nothing to merge, no chunk made)
+  // Round 24: while any kid still has a mesh that is not merged (its shape or picture came late, it was fading in, nothing shared
+  // its material yet), the section is looked at again: 2 s on, then 4, then every 8 (a chunk made starts the count again).
+  if (kids.some(k => k.$obj !== null && !(k.$batFull && !k.$batFull.dead))) { sec.$batchIdle = (sec.$batchIdle ?? 0) + 1; $scnBatchAgain(sec, Math.min(8, 2 ** sec.$batchIdle)); }
+}
+/** Round 24: is there still a plain mesh below kid `k` that no chunk has taken (and that is not ruled out for good)? */
+function $scnBatchOpen(k, depth = 0) {
+  if (k.$obj === null || k.$noBatch || k.$light || k.$skinner || k.$morpher) return false;
+  const mesh = k.$mesh;
+  if (mesh && !mesh.$bat && !mesh.$extra && !mesh.isSkinnedMesh) return true;
+  const kids = k.$kids; if (kids && depth < 6) for (let i = 0; i < kids.length; i++) if ($scnBatchOpen(kids[i], depth + 1)) return true;
+  return false;
+}
+/** Round 24: the section is looked at again in a while (kids that left a chunk, or were too fresh for one, join the next). */
+function $scnBatchAgain(sec, wait) {
+  if (!sec || sec.$batchQ || sec.$obj === null) return;
+  sec.$batchQ = true; sec.$batchAt = SCNFrame.time + wait; sec.$batchTries = (sec.$batchTries ?? 0) + 1; $SCNBatch.q.push(sec);
 }
 function $scnBatchChunk(sec, so, pieces, kidsIn) {
-  // only where pieces share a material; a mesh joins only if all its pieces are merged (repeat until stable)
-  let use = [...pieces.values()];
-  for (;;) {
-    const single = new Set(); for (const p of use) if (p.items.length < 2) for (const it of p.items) single.add(it.mesh);
-    const next = use.map(p => ({ ...p, items: p.items.filter(it => !single.has(it.mesh)) })).filter(p => p.items.length >= 2);
-    const n0 = use.reduce((a, p) => a + p.items.length, 0), n1 = next.reduce((a, p) => a + p.items.length, 0); use = next; if (n0 === n1) break;
-  }
-  if (!use.length) return;
-  const bat = { sec, objs: [], meshes: new Map(), nodes: new Set(), kids: kidsIn, detached: 0, dead: false };
+  // only where pieces share a material. Round 24: a mesh joins when at least ONE of its pieces shares its material with another
+  // mesh of the chunk; its other pieces come along even alone (a one-piece "merge": the same draw as before). The old rule (all of
+  // a mesh's pieces shared, or none merged) left out every building: each has one wall picture of its own, so its roof, trim and
+  // ledges (the same materials on every building) were drawn building by building - 118 of ~320 draws a frame.
+  const shared = new Set(); for (const p of pieces.values()) if (p.items.length >= 2) for (const it of p.items) shared.add(it.mesh);
+  const use = [...pieces.values()].map(p => ({ ...p, items: p.items.filter(it => shared.has(it.mesh)) })).filter(p => p.items.length >= 1);
+  if (!use.length) return null;
+  const bat = { sec, objs: [], meshes: new Map(), nodes: new Set(), detached: 0, dead: false, recs: new Map() };
   for (const p of use) {
-    const o = $scnBatchMerge(p, so); bat.objs.push(o);
+    const o = $scnBatchMerge(p, so); o.$batItems = p.items.length; bat.objs.push(o);
     for (const it of p.items) { let r = bat.meshes.get(it.mesh); if (!r) bat.meshes.set(it.mesh, r = []); r.push(o, it.at, it.count); }
+    for (const it of p.items) { let r = bat.recs.get(it.mesh); if (!r) bat.recs.set(it.mesh, r = []); r.push({ o, base: it.base, verts: it.verts, geo: it.geo }); }
   }
   for (const mesh of bat.meshes.keys()) { mesh.visible = false; mesh.$bat = bat; for (let o = mesh.parent; o && o !== so; o = o.parent) if (o.$node) { o.$node.$bat = bat; bat.nodes.add(o.$node); } }
-  for (const k of kidsIn) if (k.$bat !== bat) k.$bat = bat;      // (the chunk's kids, batched or not, are not walked again until it is rebuilt)
   for (const o of bat.objs) so.add(o);
   (sec.$bats ??= []).push(bat);
-  $SCNBatch.built++;
+  $SCNBatch.built++; sec.$batchIdle = 0;
+  return bat;
 }
 
 function $scnBatchMerge(p, so) {
@@ -6459,7 +6483,7 @@ function $scnBatchMerge(p, so) {
       if (uv) { uv[o * 2] = U.getX(v); uv[o * 2 + 1] = U.getY(v); }
       if (col) { col[o * 3] = C.getX(v); col[o * 3 + 1] = C.getY(v); col[o * 3 + 2] = C.getZ(v); }
     }
-    it.at = at; for (let i = 0; i < local.length; i++) idx[at++] = local[i] + base;
+    it.at = at; it.base = base; it.verts = verts; for (let i = 0; i < local.length; i++) idx[at++] = local[i] + base;
   }
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
@@ -6476,29 +6500,88 @@ function $scnUnbatch(bat, why) {
   if (!bat || bat.dead) return; bat.dead = true; if (why !== 'gone') $SCNBatch.broken++;
   for (const o of bat.objs) { o.removeFromParent(); o.geometry.dispose(); }
   for (const mesh of bat.meshes.keys()) { mesh.$bat = null; if (mesh.$node && mesh.$node.$mesh === mesh) mesh.visible = true; }
-  for (const n of bat.nodes) if (n.$bat === bat) n.$bat = null;
-  for (const k of bat.kids) if (k.$bat === bat) k.$bat = null;
   const s = bat.sec; if (s.$bats) { const i = s.$bats.indexOf(bat); if (i >= 0) s.$bats.splice(i, 1); }
+  for (const n of bat.nodes) if (n.$bat === bat) { let other = null; if (s.$bats) for (const x of s.$bats) if (!x.dead && x.nodes.has(n)) { other = x; break; } n.$bat = other; }      // (round 24: a node may stand in several chunks)
   if (why === 'gone' || s.$obj === null) return;
   if (!s.$batchQ) { s.$batchQ = true; s.$batchAt = SCNFrame.time; s.$batchTries = (s.$batchTries ?? 0) + 1; $SCNBatch.q.push(s); }
+}
+/** Round 24. Node-side hook: node `n` has a new mesh (a shape that arrives late: TrueMesh hands the true buildings over one a
+ *  frame after launch). If a chunk has already marked the section's kid it stands under, that kid is walked again by a later
+ *  build. Before, such a mesh joined only when its chunk fell apart - which the moving buildings saw to every few seconds. */
+function $scnBatchFresh(n) {
+  if ($SCNBatch.off) return;
+  for (let a = n, i = 0; a && i < 8; a = a.$parent, i++) if (a.$batFull) { a.$batFull = null; const sec = a.$parent; if (sec) { sec.$batchIdle = 0; $scnBatchAgain(sec, $SCNBatch.again); } return; }
+}
+/** Round 24. Node-side hook: node `n` is about to MOVE (its transform only). If it is one of its section's own kids - a building of
+ *  the scenery stood up again ahead, about 5 a second - it stays in its chunk: next frame its vertices are written again in place
+ *  in the merged meshes (a few hundred numbers and a small buffer upload). Before, each such building left its chunk, was drawn
+ *  piece by piece, and every few seconds a chunk that had lost a quarter fell apart and was built again. Returns false when the
+ *  old way applies (not a section's own kid, or a thing that moves all the time: three frames with a move inside a second). */
+function $scnBatchMoved(n) {
+  const b = n.$bat; if (!b || b.dead || n.$parent !== b.sec) return false;
+  const now = SCNFrame.time;
+  if (now - (n.$batMoveAt ?? -9) < 1.0) { if (n.$batMoveF !== SCNFrame.frame) { n.$batMoveF = SCNFrame.frame; if (++n.$batMoveN > 2) return false; } }
+  else { n.$batMoveAt = now; n.$batMoveN = 1; n.$batMoveF = SCNFrame.frame; }
+  (b.sec.$batMoved ??= new Set()).add(n); $SCNBatch.movedSecs.add(b.sec);
+  return true;
+}
+/** Every frame, after the game's update: the moved kids' vertices, written again where they stand now (in every chunk they are in). */
+function $scnBatchRebake() {
+  const S = $SCNBatch.movedSecs; if (!S.size) return;
+  const M = $SCNBatch.$M ??= new THREE.Matrix4(), N = $SCNBatch.$N ??= new THREE.Matrix3();
+  for (const sec of S) {
+    const moved = sec.$batMoved; sec.$batMoved = null; const so = sec.$obj; if (!moved || !so || !sec.$bats) continue;
+    for (const b of sec.$bats) {
+      if (b.dead) continue;
+      for (const [mesh, recs] of b.recs) {
+        if (!b.meshes.has(mesh)) continue;                                // (it has left the chunk)
+        let under = false; for (let o = mesh.parent; o && o !== so; o = o.parent) if (o.$node && moved.has(o.$node)) { under = true; break; }
+        if (!under) continue;
+        M.copy(mesh.matrix); for (let o = mesh.parent; o && o !== so; o = o.parent) M.premultiply(o.matrix);
+        const e = M.elements; N.getNormalMatrix(M); const n = N.elements;
+        for (const r of recs) {
+          const g = r.o.geometry, pa = g.attributes.position, na = g.attributes.normal, pos = pa.array, nor = na ? na.array : null;
+          const P = r.geo.attributes.position, NN = r.geo.attributes.normal, verts = r.verts;
+          for (let w = 0; w < verts.length; w++) {
+            const v = verts[w], o = r.base + w, x = P.getX(v), y = P.getY(v), z = P.getZ(v);
+            pos[o * 3] = e[0] * x + e[4] * y + e[8] * z + e[12]; pos[o * 3 + 1] = e[1] * x + e[5] * y + e[9] * z + e[13]; pos[o * 3 + 2] = e[2] * x + e[6] * y + e[10] * z + e[14];
+            if (nor) { const a = NN.getX(v), bb = NN.getY(v), c = NN.getZ(v); let X = n[0] * a + n[3] * bb + n[6] * c, Y = n[1] * a + n[4] * bb + n[7] * c, Z = n[2] * a + n[5] * bb + n[8] * c; const l = Math.hypot(X, Y, Z) || 1; nor[o * 3] = X / l; nor[o * 3 + 1] = Y / l; nor[o * 3 + 2] = Z / l; }
+          }
+          pa.addUpdateRange(r.base * 3, verts.length * 3); pa.needsUpdate = true;
+          if (na) { na.addUpdateRange(r.base * 3, verts.length * 3); na.needsUpdate = true; }
+          if (r.o.$batItems === 1) { g.computeBoundingSphere(); g.computeBoundingBox(); }      // (one building's own piece: its bounds follow it, so it is still left out when out of view)
+          else r.o.frustumCulled = false;                                  // (a piece shared by buildings all along the street: always partly in view; no bounds to keep right)
+        }
+      }
+    }
+    $SCNBatch.rebaked = ($SCNBatch.rebaked ?? 0) + moved.size;
+  }
+  S.clear();
 }
 /** Node-side hook: node `n` (or its mesh) is about to change. Its meshes leave the chunk at once (their triangles in the merged
  *  index become degenerate, one small index upload; the originals show); once a quarter of a chunk has left, it is rebuilt. */
 function $scnBatchTouch(n) {
-  const b = n.$bat; if (!b) return;
+  const b0 = n.$bat; if (!b0) return;
   if ($SCNBatch.trace) { const k = new Error().stack.split('\n').slice(2, 6).map(x => x.trim().slice(3, 60)).join(' < '); $SCNBatch.trace[k] = ($SCNBatch.trace[k] ?? 0) + 1; }
   n.$touchAt = SCNFrame.time; n.$bat = null;
-  if (b.dead) return;
-  const so = b.sec.$obj, no = n.$obj;
-  for (const [mesh, r] of b.meshes) {
-    let under = false; for (let o = mesh; o && o !== so; o = o.parent) if (o === no) { under = true; break; }
-    if (!under) continue;
-    for (let i = 0; i < r.length; i += 3) { const ia = r[i].geometry.index; ia.array.fill(0, r[i + 1], r[i + 1] + r[i + 2]); ia.addUpdateRange(r[i + 1], r[i + 2]); ia.needsUpdate = true; }
-    b.meshes.delete(mesh); mesh.$bat = null; for (let o = mesh.parent; o && o !== no; o = o.parent) if (o.$node && o.$node.$bat === b) o.$node.$bat = null;
-    if (mesh.$node && mesh.$node.$mesh === mesh) mesh.visible = true;
-    b.detached++;
+  const sec = b0.sec, so = sec.$obj, no = n.$obj;
+  const bats = sec.$bats && sec.$bats.length > 1 ? sec.$bats.slice() : [b0];      // (round 24: a node may have meshes in several of its section's chunks)
+  for (const b of bats) {
+    if (b.dead) continue;
+    const was = b.detached;
+    for (const [mesh, r] of b.meshes) {
+      let under = false; for (let o = mesh; o && o !== so; o = o.parent) if (o === no) { under = true; break; }
+      if (!under) continue;
+      for (let i = 0; i < r.length; i += 3) { const ia = r[i].geometry.index; ia.array.fill(0, r[i + 1], r[i + 1] + r[i + 2]); ia.addUpdateRange(r[i + 1], r[i + 2]); ia.needsUpdate = true; }
+      b.meshes.delete(mesh); mesh.$bat = null; for (let o = mesh.parent; o && o !== no; o = o.parent) if (o.$node && o.$node.$bat === b) o.$node.$bat = null;
+      if (mesh.$node && mesh.$node.$mesh === mesh) mesh.visible = true;
+      b.detached++;
+    }
+    if (b.detached !== was && (b.detached >= Math.max(3, (b.meshes.size + b.detached) / 4) || b.meshes.size === 0)) $scnUnbatch(b);
   }
-  if (b.detached >= Math.max(3, (b.meshes.size + b.detached) / 4) || b.meshes.size === 0) $scnUnbatch(b);
+  // (round 24) the section's kid it stands under has a plain mesh again: a later build may take it (once it has been still a while)
+  for (let a = n, i = 0; a && a !== sec && i < 8; a = a.$parent, i++) if (a.$batFull) { a.$batFull = null; break; }
+  $scnBatchAgain(sec, 1.0);
 }
 
 // Web-only (draw calls): many copies of one small moving thing (the coins: one shared geometry and material, each bobbing and
@@ -17887,7 +17970,7 @@ extend(Game, class {
     this.runBestMult = max(this.runBestMult, now.mult);
     const held = this.runner.letterMask | this.runner.word << 10, glory = this.runner.glory, glamour = this.runner.handsome ? Int(ceil(this.runner.handsomeT / glory.time * 20)) : -1;
     const metres = Int(this.runner.distance), door = this.world.doors.first, doorIn = (door != null ? max(0, Int((door.z - p.z) / 10) * 10) : null) ?? -1;
-    if (metres !== this.lastMetres) { this.lastMetres = metres; this.ui(s => { s.ticker.metres = metres; }); }      // (the metres: the HUD's ticker only, GameState at the end of the run)
+    if (metres !== this.lastMetres) { this.lastMetres = metres; this.state.ticker.$pub.metres = metres; }      /* (web, round 24: kept without a render - the big number below is the metres on the web) */      // (the metres: the HUD's ticker only, GameState at the end of the run)
     if (doorIn !== this.lastDoorIn) {
       this.lastDoorIn = doorIn;
       const to = (door != null ? (door.lane < 0 ? "←  " : "") + Theme.all[door.theme].icon + " " + T(Theme.all[door.theme].name) + (door.lane > 0 ? "  →" : door.lane === 0 ? "  ↑" : "") : null) ?? "";      // and which lane it is in
@@ -17906,8 +17989,8 @@ extend(Game, class {
       this.ui(s => { s.switchLeft = sw; s.switchTo = name; s.switchAuto = auto; });
     }
     { const ch = this.runner.chain >= 2 ? this.runner.chain : 0; if (ch !== this.lastChain) { this.lastChain = ch; this.ui(s => { s.chain = ch; }); } }      // GAMEPLAY-10 A4: CHAIN x<n> under the multiplier
-    if (head !== this.lastHead) { this.lastHead = head; this.lastTick = tick; this.ui(s => { s.ticker.headline = head; }); }      // the score and the coins: the HUD's ticker only (Ticker)
-    if (now.orbs !== this.shown.orbs) { this.shown.orbs = now.orbs; this.ui(s => { s.ticker.orbs = now.orbs; }); }
+    if (head !== this.lastHead) { this.lastHead = head; this.lastTick = tick; if (!$webTick.set(this.state.ticker, 'headline', 'br-tk-head', head, head + " m")) this.ui(s => { s.ticker.headline = head; }); }      /* (web, round 24: written straight to the page; see $webTick) */      // the score and the coins: the HUD's ticker only (Ticker)
+    if (now.orbs !== this.shown.orbs) { this.shown.orbs = now.orbs; const o = now.orbs; if (!$webTick.set(this.state.ticker, 'orbs', 'br-tk-orbs', o, `${o}`)) this.ui(s => { s.ticker.orbs = o; }); }
     if (!eq(chips, this.lastChips) || danger !== this.lastDanger || looks !== this.lastLooks || held !== this.lastLetters || glamour !== this.lastHandsome || now.mult !== this.shown.mult || now.flow !== this.shown.flow || now.rush !== this.shown.rush || now.hint !== this.shown.hint) {
       this.lastChips = chips; this.lastDanger = danger; this.lastLooks = looks; this.lastLetters = held; this.lastHandsome = glamour; this.shown = tup({score: 0, orbs: now.orbs, mult: now.mult, flow: now.flow, rush: now.rush, hint: now.hint});
       this.ui(s => { s.powers = chips; s.danger = danger; s.looks = looks; s.mult = now.mult; s.flow = now.flow / 20; s.rush = now.rush; s.hint = now.hint;
@@ -36394,7 +36477,7 @@ class TickerScore$App extends View {
   get body() {
     const box = TickerBox$App.size(44, {digits: this.ticker.headline.count, tail: " m"});      // (web, his word 2026-12-07: "delete the skill system, only keep metres": the big number is how far he has run)
     return Color.clear.frame({width: box.width, height: box.height}).overlay({alignment: 'leading'}, () =>      // (the word is an overlay on a box of a set size: what is laid over a view is no part of its layout)
-      new Text(this.ticker.headline + " m").font(display(44)).foregroundStyle(Color.white).monospacedDigit().shadow({color: Color.black.opacity(0.5), radius: 0, x: 2, y: 3}).fixedSize()
+      new Text(this.ticker.headline + " m").font(display(44)).foregroundStyle(Color.white).monospacedDigit().shadow({color: Color.black.opacity(0.5), radius: 0, x: 2, y: 3}).fixedSize().webClass('br-tk-head')
     )
     .transaction(t => { t.animation = null; });                         // the score must never cross-fade when something else on the HUD animates
   }
@@ -36421,7 +36504,7 @@ class TickerCoins$App extends View {
   constructor({ticker} = {}) { super(); this.ticker = ticker; }
   get body() {
     const box = TickerBox$App.size(26, {digits: String(this.ticker.orbs).count});
-    return Color.clear.frame({width: box.width, height: box.height}).overlay({alignment: 'leading'}, () => new Text(`${this.ticker.orbs}`).font(display(26)).foregroundStyle(Color.white).monospacedDigit().fixedSize());
+    return Color.clear.frame({width: box.width, height: box.height}).overlay({alignment: 'leading'}, () => new Text(`${this.ticker.orbs}`).font(display(26)).foregroundStyle(Color.white).monospacedDigit().fixedSize().webClass('br-tk-orbs'));
   }
 }
 
@@ -39840,6 +39923,22 @@ class BoxBadge extends View {
 const $WEB_APP_URL = 'https://apps.apple.com/app/id6827835863';
 
 /// What the web layer shows: the tour (and its page), which OPTIONS card is open. One shared object: views hold it as `web`.
+/** Web (round 24, speed): the run's counters (metres, coins) change up to 20 times a second. Published, each change re-rendered the
+ *  three ticker views and re-measured every fitted text on the page (a forced layout): ~8% of a slow machine's time. Now the text
+ *  node is written directly; the ticker's value is kept current without telling the watchers, so a later render shows the same.
+ *  Returns false when the view must render after all (not on the page yet, or the number of digits changed: its box has a set width). */
+const $webTick = {
+  els: {}, len: {},
+  set(ticker, key, cls, value, text) {
+    let el = this.els[cls];
+    if (!el || !el.isConnected) { el = typeof document !== 'undefined' ? document.querySelector('.' + cls) : null; this.els[cls] = el; this.len[cls] = el ? String(ticker.$pub[key]).length : -1; }
+    const t = el && el.firstChild;
+    if (!t || t.nodeType !== 3 || el.childNodes.length !== 1 || String(value).length !== this.len[cls]) { this.els[cls] = null; return false; }
+    ticker.$pub[key] = value; t.data = text;
+    return true;
+  },
+};
+
 class WebUI extends ObservableObject {
   constructor() {
     super();
