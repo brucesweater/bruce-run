@@ -40080,6 +40080,8 @@ const $webTick = {
     ticker.$pub[key] = value; t.data = text;
     return true;
   },
+  // (round 25, tried and dropped: giving the counter boxes a fixed size + `contain: layout size` so a new number stays inside
+  // them. The browser trace showed layout time 638 -> 564 ms per 20 s at 6x slow-down, 0.4% of the main thread: not worth it.)
 };
 
 class WebUI extends ObservableObject {

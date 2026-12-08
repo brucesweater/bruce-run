@@ -25,20 +25,116 @@ html, body { height: 100dvh; }                       /* (the visible height on p
   box-sizing: border-box; padding-top: clamp(0px, min(53.44vw, 100dvh - 440px), 53.44vw);      /* (the column sits under the picture; in a short window it moves up over its dark lower part) */
   transition: opacity 0.45s ease; }
 /* His picture (start-bg.webp, 1716x917) behind the start screen, whole and never cropped at the sides: as wide as the window, at the
-   top, fading into the black below it. */
-#start::before { content: ""; position: absolute; left: 0; top: 0; width: 100%; aspect-ratio: 1716 / 917; z-index: -1;
-  background: url("./start-bg.webp") center top / 100% auto no-repeat;
-  -webkit-mask-image: linear-gradient(#000 72%, transparent 100%); mask-image: linear-gradient(#000 72%, transparent 100%); }
+   top, fading into the black below it.
+   Round 26, the opening (index.html has the markup and the script that starts it). One clock for every piece: each animation's delay
+   is its moment minus --t0, so the short opening (.quick) is the same film begun late. Every piece rests in its final look, so
+   "animation: none" (.skip, .calm) is the finished page. Only transform and opacity move: the browser's compositor plays it while
+   the game's script loads on the main thread - and only one animation on each element (Chrome keeps two animations of one property
+   on one element off the compositor: checked with tools/run.mjs --trace-anim), which is why the picture, the lights and the gleam are nested.
+     0.25 s flash, close-up 1 (eyes) · 0.95 s flash, close-up 2 (smile, bow tie) · 1.65 s flash, the whole picture pulling back,
+     2.0 s the quote uncovered · 3.0 s the stamp lands, police lights · 3.5 s the band rises · 3.75 s the title runs in · 4.2 s rest. */
+#start { --t0: 0s; }
+#start.quick { --t0: 2.95s; }
+#start:not(.go) > * { visibility: hidden; }
+.start-photo { position: absolute; left: 0; top: 0; width: 100%; aspect-ratio: 1716 / 917; z-index: 0; pointer-events: none; }
+.start-zoom { position: absolute; inset: 0; transform-origin: 0 0; will-change: transform; }      /* (the slow zoom of the resting page; the film's own moves are .start-pic's) */
+.start-pic { position: absolute; inset: 0; background: url("./start-bg.webp") center / 100% 100% no-repeat; transform-origin: 0 0; will-change: transform, opacity; }
+.start-fade { position: absolute; left: 0; top: 0; width: 100%; height: 130%; background: linear-gradient(transparent 55.4%, #000 76.9%); }      /* (as the old mask: clear to 72% of the picture, black at its foot, and black on below it) */
+.start-veil { position: absolute; left: 0; top: 0; width: 67%; height: 130%; background: linear-gradient(90deg, #000 91%, transparent); transform: scaleX(0); transform-origin: 100% 50%; will-change: transform; }      /* (inside the picture, over the quote: the close-ups show only him) */
+.start-shine { position: absolute; inset: 0; overflow: hidden; }      /* (the gleam stays on the picture) */
+.start-gleam { position: absolute; left: 0; top: -10%; width: 22%; height: 120%; background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.17), transparent);
+  transform: translateX(-130%) skewX(-18deg); will-change: transform; }
+.start-stamp { position: absolute; left: 5.2vw; top: 3vw; padding: 0.7vw 1.7vw 0.9vw; border: 0.42vw solid #ff3b30; border-radius: 0.9vw; color: #ff3b30; text-align: center;
+  transform: rotate(-7deg); transform-origin: 50% 50%; text-shadow: 0 0 1.2vw rgba(255, 59, 48, 0.45); box-shadow: 0 0 1.6vw rgba(255, 59, 48, 0.25), inset 0 0 1vw rgba(255, 59, 48, 0.2); will-change: transform, opacity; }
+.start-stamp b { display: block; font: 900 4.3vw/1 "Inter", system-ui, sans-serif; letter-spacing: 0.09em; margin-right: -0.09em; }
+.start-stamp i { display: block; margin-top: 0.5vw; font: 800 1.42vw/1.1 "Inter", system-ui, sans-serif; font-style: normal; letter-spacing: 0.2em; margin-right: -0.2em; text-transform: uppercase; }
+/* An upright window (a phone): the stamp is bigger and sits in the dark lower left of the picture, under his name. (Not in a very short
+   window, where the column moves up over that part.) */
+@media not ((min-aspect-ratio: 1/1) and (min-width: 760px)) { @media (min-height: 620px) {
+  .start-stamp { left: 4.6vw; top: 36.5vw; padding: 1vw 2.4vw 1.3vw; border-width: 0.6vw; border-radius: 1.3vw; }
+  .start-stamp b { font-size: 6.4vw; } .start-stamp i { font-size: 2.1vw; margin-top: 0.8vw; }
+} }
+.start-cops { position: absolute; inset: 0; z-index: 0; pointer-events: none; }
+.start-cops i { position: absolute; top: 0; bottom: 0; width: 58%; will-change: opacity; }      /* (i: the slow pulse of the resting page; u inside it: the light and its first flashes) */
+.start-cops i:first-child { left: 0; } .start-cops i:last-child { right: 0; }
+.start-cops u { position: absolute; inset: 0; opacity: 0.6; will-change: opacity; }
+.start-cops i:first-child u { background: radial-gradient(ellipse 100% 75% at 0% 45%, rgba(255, 36, 36, 0.62), transparent 70%); }
+.start-cops i:last-child u { background: radial-gradient(ellipse 100% 75% at 100% 45%, rgba(40, 110, 255, 0.66), transparent 70%); }
+.start-frame { position: absolute; inset: max(18px, 4.5vmin); z-index: 3; pointer-events: none; opacity: 0; --c: rgba(255, 255, 255, 0.9); --l: max(26px, 5vmin); will-change: opacity;
+  background: linear-gradient(var(--c), var(--c)) 0 0 / var(--l) 3px, linear-gradient(var(--c), var(--c)) 0 0 / 3px var(--l),
+    linear-gradient(var(--c), var(--c)) 100% 0 / var(--l) 3px, linear-gradient(var(--c), var(--c)) 100% 0 / 3px var(--l),
+    linear-gradient(var(--c), var(--c)) 0 100% / var(--l) 3px, linear-gradient(var(--c), var(--c)) 0 100% / 3px var(--l),
+    linear-gradient(var(--c), var(--c)) 100% 100% / var(--l) 3px, linear-gradient(var(--c), var(--c)) 100% 100% / 3px var(--l); background-repeat: no-repeat; }
+.start-flash { position: absolute; inset: 0; z-index: 4; pointer-events: none; background: #fff; opacity: 0; will-change: opacity; }
+.start-col { position: relative; z-index: 2; }
+
+#start.go .start-pic { animation: st-pic 4.2s linear calc(0s - var(--t0)) backwards; }
+#start.go .start-zoom { animation: st-breathe 15s ease-in-out calc(4.2s - var(--t0)) infinite alternate; }
+#start.go .start-fade { animation: st-hide 1.65s linear calc(0s - var(--t0)); }
+#start.go .start-veil { animation: st-veil 2.9s linear calc(0s - var(--t0)) backwards; }
+#start.go .start-gleam { animation: st-gleam 7.5s ease-in-out calc(2.05s - var(--t0)) infinite backwards; }      /* (across the quote as it appears, then every 7.5 s) */
+#start.go .start-stamp { animation: st-stamp 0.5s cubic-bezier(0.5, 0, 0.9, 0.4) calc(3s - var(--t0)) backwards; }
+#start.go .start-photo { animation: st-shake 0.34s linear calc(3.26s - var(--t0)); }
+#start.go .start-cops u { animation: st-cop 1.9s linear calc(3.1s - var(--t0)) backwards; }
+#start.go .start-cops i:last-child u { animation-delay: calc(3.42s - var(--t0)); }
+#start.go .start-cops i { animation: st-cop-idle 2.6s ease-in-out calc(5s - var(--t0)) infinite alternate; }
+#start.go .start-cops i:last-child { animation-delay: calc(6.3s - var(--t0)); }
+#start.go .start-frame { animation: st-frame 1.65s linear calc(0s - var(--t0)); }
+#start.go .start-flash { animation: st-flash 2s linear calc(0s - var(--t0)); }
+#start.go .start-col { animation: st-col 0.7s cubic-bezier(0.2, 0.8, 0.2, 1) calc(3.5s - var(--t0)) backwards; }
+#start.go .start-title { animation: st-title 0.62s cubic-bezier(0.2, 0.9, 0.25, 1) calc(3.75s - var(--t0)) backwards; }
+#start.go .start-title::after { animation: st-trail 0.8s ease-out calc(3.75s - var(--t0)) backwards; }
+#start.go .start-tag { animation: st-tag 0.6s ease-out calc(4.1s - var(--t0)) backwards; }
+/* A click or a key (.skip): the film is over, only the quiet movement of the resting page goes on. Reduce Motion / Reduce Flashing (.calm): nothing moves. */
+#start.skip .start-zoom { animation: st-breathe 15s ease-in-out infinite alternate; }
+#start.skip .start-gleam { animation: st-gleam 7.5s ease-in-out 2s infinite; }
+#start.skip .start-cops i { animation: st-cop-idle 2.6s ease-in-out infinite alternate; }
+#start.skip .start-cops i:last-child { animation-delay: 1.3s; }
+#start.skip .start-pic, #start.skip .start-cops u, #start.skip .start-fade, #start.skip .start-veil, #start.skip .start-stamp, #start.skip .start-photo, #start.skip .start-frame, #start.skip .start-flash,
+#start.skip .start-col, #start.skip .start-title, #start.skip .start-title::after, #start.skip .start-tag { animation: none; }
+#start.calm *, #start.calm *::after { animation: none !important; }
+#start.calm .start-cops { display: none; }
+
+/* (@keyframes st-pic, the picture through the three shots, is written by the script in index.html: its close-ups depend on the window) */
+@keyframes st-breathe { from { transform: none; } to { transform: translate(-2.7vw, -0.75vw) scale(1.035); } }      /* (about his face: 77% across, 40% down) */
+@keyframes st-hide { from, 99.9% { opacity: 0; } }
+@keyframes st-veil { 0%, 70% { transform: none; animation-timing-function: cubic-bezier(0.6, 0, 0.2, 1); } 100% { transform: scaleX(0); } }      /* (it draws back to the right: the quote appears in reading order) */
+@keyframes st-gleam { 0% { transform: translateX(-130%) skewX(-18deg); } 17%, 100% { transform: translateX(520%) skewX(-18deg); } }
+@keyframes st-stamp {
+  0% { opacity: 0; transform: rotate(-21deg) scale(3.4); }
+  55% { opacity: 1; transform: rotate(-7deg) scale(0.93); animation-timing-function: ease-out; }
+  78% { opacity: 1; transform: rotate(-7deg) scale(1.06); }
+  100% { opacity: 1; transform: rotate(-7deg) scale(1); }
+}
+@keyframes st-shake { 0%, 100% { transform: none; } 15% { transform: translate(-7px, 5px); } 35% { transform: translate(6px, -4px); } 55% { transform: translate(-4px, 3px); } 78% { transform: translate(2px, -2px); } }
+@keyframes st-cop { 0% { opacity: 0; } 8% { opacity: 1; } 17% { opacity: 0.05; } 34% { opacity: 0.05; } 42% { opacity: 1; } 51% { opacity: 0.05; } 68% { opacity: 0.05; } 76% { opacity: 0.9; } 100% { opacity: 0.6; } }
+@keyframes st-cop-idle { from { opacity: 1; } to { opacity: 0.3; } }
+@keyframes st-frame { 0%, 15% { opacity: 0; } 15.2%, 99% { opacity: 0.9; } 100% { opacity: 0; } }
+@keyframes st-flash { 0%, 12.4% { opacity: 0; } 12.5% { opacity: 0.75; } 27% { opacity: 0; } 47.4% { opacity: 0; } 47.5% { opacity: 0.7; } 62% { opacity: 0; } 82.4% { opacity: 0; } 82.5% { opacity: 0.8; } 100% { opacity: 0; } }
+@keyframes st-col { from { opacity: 0; transform: translateY(34px); } }
+@keyframes st-title { 0% { opacity: 0; transform: translateX(-70vw) skewX(-26deg); } 25% { opacity: 1; } 72% { opacity: 1; transform: translateX(8px) skewX(5deg); } 100% { opacity: 1; transform: none; } }
+@keyframes st-trail { 0% { opacity: 0; transform: scaleX(1); } 20% { opacity: 0.95; transform: scaleX(1); } 100% { opacity: 0; transform: scaleX(0.15); } }
+@keyframes st-tag { from { opacity: 0; transform: translateX(-16px); } }
+@keyframes st-ring { from { opacity: 0.85; transform: scale(1); } to { opacity: 0; transform: scale(1.32, 1.7); } }
+@keyframes st-pop { 0% { transform: scale(0.9); } 55% { transform: scale(1.09); } 100% { transform: scale(1); } }
 #start.gone { opacity: 0; pointer-events: none; }
 .start-col { width: min(400px, 88vw); text-align: center; }
-.start-title { margin: 0 0 6px; font: italic 900 clamp(44px, 9vw, 72px)/1 "Nunito", system-ui, sans-serif; letter-spacing: -0.5px; color: #ff8a29;
+.start-tag { margin: 0 0 8px; font: 800 12px/1.2 "Inter", system-ui, sans-serif; letter-spacing: 0.22em; text-transform: uppercase; color: #ffd13f; }
+.start-title { position: relative; width: fit-content; margin: 0 auto 6px; font: italic 900 clamp(44px, 9vw, 72px)/1 "Nunito", system-ui, sans-serif; letter-spacing: -0.5px; color: #ff8a29;
   text-shadow: 0 4px 0 #7a3a06, 0 10px 30px rgba(255, 138, 41, 0.35); }
+.start-title::after { content: ""; position: absolute; right: 96%; top: 46%; width: 70vw; height: 0.16em; border-radius: 0.08em; opacity: 0; transform-origin: 100% 50%;
+  background: linear-gradient(90deg, rgba(255, 138, 41, 0), #ff8a29 70%, #ffd13f); }      /* (the streak behind the title as it runs in) */
 .start-sub { margin: 0 0 18px; font-size: 14px; color: rgba(255, 255, 255, 0.7); min-height: 1.3em; }
 .start-bar { height: 6px; border-radius: 3px; background: rgba(255, 255, 255, 0.24); overflow: hidden; margin: 0 auto 22px; width: 80%; }
 .start-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #ffd13f, #ff8a29); border-radius: 3px; transition: width 0.2s linear; }
 .start-play { font: italic 900 26px/1 "Nunito", system-ui, sans-serif; color: #1f1205; background: linear-gradient(#ffd13f, #ff8a29); border: 0; border-radius: 999px;
   padding: 16px 54px; cursor: pointer; box-shadow: 0 6px 0 #a24c08, 0 12px 26px rgba(0, 0, 0, 0.5); transition: transform 0.08s ease, opacity 0.2s ease; }
+.start-play { position: relative; }
 .start-play:disabled { opacity: 0.35; cursor: default; }
+/* Ready: the button pops once and a ring keeps leaving it. */
+#start:not(.calm) .start-play:not(:disabled) { animation: st-pop 0.45s ease-out; }
+.start-play::after { content: ""; position: absolute; inset: 0; border-radius: 999px; border: 3px solid #ffd13f; opacity: 0; pointer-events: none; }
+#start:not(.calm) .start-play:not(:disabled)::after { animation: st-ring 1.5s ease-out 0.3s infinite; }
 .start-play:not(:disabled):active { transform: translateY(3px); box-shadow: 0 3px 0 #a24c08, 0 8px 18px rgba(0, 0, 0, 0.5); }
 .start-play:focus-visible { outline: 3px solid #fff; outline-offset: 4px; }
 .start-keys { list-style: none; padding: 0; margin: 26px 0 0; font-size: 13px; color: rgba(255, 255, 255, 0.62); line-height: 1.9; }
@@ -61,7 +157,8 @@ kbd { display: inline-block; min-width: 1.5em; padding: 0 5px; margin: 0 1px; bo
   .start-col { width: auto; box-sizing: border-box; padding: 84px max(28px, 4vw) 12px; text-align: left;
     background: linear-gradient(to top, rgba(0, 0, 0, 0.97) 0%, rgba(0, 0, 0, 0.9) 58%, rgba(0, 0, 0, 0) 100%);
     display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); column-gap: 28px; align-items: center;
-    grid-template-areas: "bar bar bar" "title play keys" "sub play keys" "note note note" "app . ver"; }
+    grid-template-areas: "bar bar bar" "tag play keys" "title play keys" "sub play keys" "note note note" "app . ver"; }
+  .start-tag { grid-area: tag; margin: 0 0 6px; align-self: end; }
   .start-title { grid-area: title; margin: 0; font-size: clamp(34px, 4.4vw, 58px); align-self: end; }
   .start-sub { grid-area: sub; margin: 4px 0 0; align-self: start; }
   .start-bar { grid-area: bar; margin: 0 0 16px; width: 100%; height: 5px; }      /* (the loading line runs the whole width of the window: full means right across) */

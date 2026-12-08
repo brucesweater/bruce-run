@@ -12,12 +12,58 @@
 <link rel="modulepreload" href="./vendor/three/three.module.min.js">
 <link rel="modulepreload" href="./vendor/htm-preact.module.js">
 <link rel="preload" as="image" href="./start-bg.webp" type="image/webp">
-<link rel="stylesheet" href="./style.css?v=ebf015050cde">
+<link rel="stylesheet" href="./style.css?v=76798082b612">
 </head>
 <body>
 <div id="app" aria-live="polite"></div>
 <div id="start" role="dialog" aria-label="Bruce Run">
+  <!-- Round 26: the opening. His picture is the stage: camera flashes cut between close-ups, the picture pulls back and the quote is
+       uncovered, a WANTED stamp lands, the police lights come on and the title runs in. All of it is CSS on transform and opacity
+       (style.css, "st-" keyframes), so it stays smooth while game.js loads; the script below only times its start and lets a click skip it. -->
+  <div class="start-photo" aria-hidden="true">
+    <div class="start-zoom"><div class="start-pic"><div class="start-veil"></div></div></div><div class="start-fade"></div><div class="start-shine"><div class="start-gleam"></div></div>
+    <div class="start-stamp"><b data-l="WANTED">WANTED</b><i data-l="for being too handsome">for being too handsome</i></div>
+  </div>
+  <div class="start-cops" aria-hidden="true"><i><u></u></i><i><u></u></i></div>
+  <div class="start-frame" aria-hidden="true"></div>
+  <div class="start-flash" aria-hidden="true"></div>
+  <script>
+  // Starts the opening when the picture is ready (or after 1.5 s without it). First visit in this tab: the whole opening; a reload: the
+  // short one (stamp and title). ?intro=1 always the whole one, ?intro=0 none. Reduce Motion (the system's) or Reduce Flashing (the game's): none.
+  (function () {
+    var s = document.getElementById("start"), q = /[?&]intro=(\d)/.exec(location.search), seen = false, calm = false;
+    try { seen = sessionStorage.getItem("br.intro") === "1"; sessionStorage.setItem("br.intro", "1"); } catch (e) {}
+    try { calm = /true|1/.test(localStorage.getItem("br.reduceFlashing") || "") || matchMedia("(prefers-reduced-motion: reduce)").matches; } catch (e) {}
+    if (/[?&](autostart|autopilot)=/.test(location.search)) calm = true;      // tests
+    var mode = q ? (q[1] === "0" ? "calm" : "full") : calm ? "calm" : seen ? "quick" : "full";
+    // The two close-ups: a point of the picture (fractions of its width and height) put at a point of the window, as large as asked
+    // and at least large enough to fill the window's height; never showing past the picture's right or lower edge when it can cover.
+    function shots() {
+      var W = innerWidth, H = innerHeight, ph = W * 917 / 1716, cover = H / ph;
+      function at(sc, px, py, cy) {
+        var tx = Math.min(0, Math.max(W / 2 - sc * px * W, W - sc * W)), hh = sc * ph;
+        var ty = hh < H ? (H - hh) / 2 : Math.min(0, Math.max(cy * H - sc * py * ph, H - hh));
+        return "translate(" + tx.toFixed(1) + "px," + ty.toFixed(1) + "px) scale(" + sc.toFixed(3) + ")";
+      }
+      var a = Math.max(2.3, cover), b = Math.max(1.9, cover * 1.25);
+      var A = at(a, 0.765, 0.38, 0.46), B = at(a * 1.07, 0.765, 0.38, 0.46), C = at(b, 0.745, 0.66, 0.5), D = at(b * 1.06, 0.745, 0.62, 0.5);
+      // The picture's film, written here with plain numbers (no variables in it: the compositor takes it as it is). Times as in style.css.
+      kf.textContent = "@keyframes st-pic{0%,5.9%{opacity:0;transform:" + A + "}6%{opacity:1;transform:" + A + "}22.5%{opacity:1;transform:" + B + "}22.6%{opacity:1;transform:" + C +
+        "}39.2%{opacity:1;transform:" + D + "}39.3%{opacity:1;transform:translate(-12.3vw,-3.4vw) scale(1.16);animation-timing-function:cubic-bezier(.16,.7,.25,1)}100%{opacity:1;transform:none}}";
+    }
+    var kf = document.createElement("style"); document.head.appendChild(kf);
+    shots(); window.addEventListener("resize", shots);
+    if (mode !== "full") s.classList.add(mode);
+    var gone = false, go = function () { if (gone) return; gone = true; s.classList.add("go"); };
+    try { var im = new Image(); im.src = "./start-bg.webp"; (im.decode ? im.decode() : Promise.reject()).then(go, go); } catch (e) { go(); }
+    setTimeout(go, 1500);
+    // A click, a tap or a key during the opening jumps to its end (the page as it rests).
+    var skip = function () { s.classList.add("skip"); s.removeEventListener("pointerdown", skip); window.removeEventListener("keydown", skip, true); };
+    s.addEventListener("pointerdown", skip); window.addEventListener("keydown", skip, true);
+  })();
+  </script>
   <div class="start-col">
+    <p class="start-tag" data-l="He's on the run. Can you keep up?">He's on the run. Can you keep up?</p>
     <h1 class="start-title">BRUCE RUN</h1>
     <p class="start-sub" id="start-sub" data-l="Loading…">Loading…</p>
     <div class="start-bar" aria-hidden="true"><div class="start-fill" id="start-fill"></div></div>
@@ -33,7 +79,7 @@
     </ul>
     <p class="start-note" id="start-note"></p>
     <p class="start-app"><a href="https://apps.apple.com/app/id6827835863" target="_blank" rel="noopener" data-l="Get Bruce Run on the iPhone">Get Bruce Run on the iPhone</a> · <a href="https://onyx-payment-888.notion.site/Bruce-Run-Privacy-Policy-407b68ad1a0f81338aefdccf8c0f4f49" target="_blank" rel="noopener" data-l="Privacy">Privacy</a></p>
-    <p class="start-ver" id="start-ver">v 2026-12-08 01:37 · ebf015050cde</p>
+    <p class="start-ver" id="start-ver">v 2026-12-08 11:09 · 76798082b612</p>
   </div>
 </div>
 <div id="turn" aria-hidden="true"><div class="turn-col"><div class="turn-phone"></div><p data-l="Turn your phone upright to play">Turn your phone upright to play</p></div></div>
@@ -57,6 +103,9 @@
     "Swipe left or right to change lane": ["左右滑动换道", "左右スワイプでレーン変更", "좌우로 스와이프해 차선 변경", "Desliza a los lados para cambiar de carril"],
     "Swipe up or tap to jump, swipe down to slide": ["上滑或点一下跳，下滑滑铲", "上スワイプかタップでジャンプ、下スワイプでスライド", "위로 스와이프나 탭으로 점프, 아래로 슬라이드", "Desliza arriba o toca para saltar, abajo para barrerte"],
     "Get Bruce Run on the iPhone": ["下载 iPhone 版 Bruce Run", "iPhone 版 Bruce Run を入手", "iPhone용 Bruce Run 받기", "Consigue Bruce Run para iPhone"],
+    "WANTED": ["通缉", "指名手配", "수배", "SE BUSCA"],
+    "for being too handsome": ["罪名：太帅", "罪状：イケメンすぎ", "죄목: 너무 잘생김", "por ser demasiado guapo"],
+    "He's on the run. Can you keep up?": ["他在逃。你追得上吗？", "逃走中。ついて来られる？", "도주 중. 따라올 수 있어?", "Está a la fuga. ¿Puedes seguirle?"],
     "Privacy": ["隐私", "プライバシー", "개인정보", "Privacidad"],
     "Turn your phone upright to play": ["把手机竖过来再玩", "スマホを縦にして遊んでね", "폰을 세로로 돌려서 플레이해", "Pon el móvil en vertical para jugar"],
     "This browser can't show the 3D game (WebGL 2 is turned off or not supported).": ["这个浏览器显示不了 3D 游戏（WebGL 2 被关闭或不支持）。", "このブラウザでは 3D ゲームを表示できない（WebGL 2 がオフか非対応）。", "이 브라우저는 3D 게임을 보여 줄 수 없어 (WebGL 2가 꺼져 있거나 지원 안 됨).", "Este navegador no puede mostrar el juego 3D (WebGL 2 está desactivado o no es compatible)."],
@@ -82,7 +131,7 @@
 // The page checks that it is the newest build: version.json is asked for past every cache; if it names another build, this copy is
 // stale (an old tab, a browser or worker cache): the caches and the worker are dropped and the page loads again, once per build.
 (function () {
-  var mine = "ebf015050cde"; window.BR_BUILD = mine;
+  var mine = "76798082b612"; window.BR_BUILD = mine;
   if (mine.indexOf("__") === 0 || !window.fetch || /^(localhost|127\.0\.0\.1)$/.test(location.hostname)) return;
   fetch("./version.json?t=" + Date.now(), { cache: "no-store" }).then(function (r) { return r.ok ? r.json() : null; }).then(function (j) {
     if (!j || !j.build || j.build === mine) return;
@@ -95,6 +144,6 @@
 })();
 </script>
 <noscript><p class="nojs">Bruce Run needs JavaScript turned on.</p></noscript>
-<script type="module" src="./game.js?v=ebf015050cde"></script>
+<script type="module" src="./game.js?v=76798082b612"></script>
 </body>
 </html>
