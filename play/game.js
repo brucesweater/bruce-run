@@ -3943,7 +3943,7 @@ class SCNNode {
   $dirty() {
     const o = this.$obj; if (o === null) return;
     if (this.$bat && !$scnBatchMoved(this)) $scnBatchTouch(this);      // (round 24: a section's own kid that only moves stays merged, written again in place)
-    $scnLocal(this, o.matrix); o.matrixWorldNeedsUpdate = true;
+    $scnLocal(this, o.matrix); o.matrixWorldNeedsUpdate = true; $SCN.mwN = ($SCN.mwN | 0) + 1;      // (mwN: something moved; the frame's second walk of the scene runs only then)
   }
 
   // ---- conversions ----
@@ -4255,7 +4255,7 @@ function $scnSubscribe(n) {
 // itself: three's add() does not mark it, and its world matrix would stay where it was.
 {
   const add0 = THREE.Object3D.prototype.add;
-  THREE.Object3D.prototype.add = function (o) { if (arguments.length === 1 && o && o.isObject3D) o.matrixWorldNeedsUpdate = true; return add0.apply(this, arguments); };
+  THREE.Object3D.prototype.add = function (o) { if (arguments.length === 1 && o && o.isObject3D) { o.matrixWorldNeedsUpdate = true; $SCN.mwN = ($SCN.mwN | 0) + 1; } return add0.apply(this, arguments); };
 }
 /** (web speed, 2026-12-07) three's updateMatrixWorld, but hidden subtrees are left alone: two thirds of the scene's objects are
  *  hidden (the hero carries every outfit and all the gear, one set shown), and three recomputed all their world matrices whenever
@@ -4525,7 +4525,7 @@ function $scnApplyConstraints(camObj) {
       const p = n.$p, s = n.$s;
       o.matrix.compose(tmpP.set(p.$x, p.$y, p.$z), pq, tmpS.set(s.$x, s.$y, s.$z));
       if (n.$pivot) o.matrix.multiply(n.$pivotInv);
-      o.matrixWorldNeedsUpdate = true;
+      o.updateMatrixWorld(true);      // (round 25: brought up to date right here - its parent's world matrix is fresh from the frame's walk - instead of a second walk of the whole scene for the dozen billboards)
     }
   }
 }
@@ -5935,7 +5935,7 @@ class SCNView extends UIView {
     const r = new THREE.WebGLRenderer({ canvas: this.$canvas, antialias: this.antialiasingMode !== 'none', powerPreference: 'high-performance', alpha: false, stencil: false, preserveDrawingBuffer: false });
     r.outputColorSpace = THREE.SRGBColorSpace; r.toneMapping = THREE.NoToneMapping;
     r.shadowMap.enabled = true; r.shadowMap.type = THREE.PCFShadowMap;
-    $scnOrderLists(r); $SCNAsync.init(r); $SCNPerf.detect(r);
+    $scnOrderLists(r); $SCNAsync.init(r); $SCNPerf.detect(r); $SCNTexQueue.r ??= r;
     this.$renderer = r; this.$sizeDirty = true; this.$layout();
     return r;
   }
@@ -6000,10 +6000,11 @@ class SCNView extends UIView {
     for (const ib of $SCNGeo.dyn) ib.needsUpdate = true;
     const s3 = this.$scene3; if (!s3) return null;
     s3.updateMatrixWorld();
+    const mw0 = $SCN.mwN;
     const cam = this.$syncCamera();
     $scnApplyConstraints(cam);
     $scnBindSkins();
-    s3.updateMatrixWorld();
+    if ($SCN.mwN !== mw0) s3.updateMatrixWorld();      // (round 25: only if something moved since the first walk; constraints update their own nodes)
     for (const n of $SCN.lights) if (n.$lt) $scnSyncLight(n);
     this.$fitShadows(cam);
     this.$syncFog();
@@ -6183,14 +6184,19 @@ const $SCNPerf = {
   set(tier) {
     this.tier = tier;
     SCNView.$maxPixelRatio = [1.5, 1.25, 1][tier];
-    $SCNShadowCap.size = [2048, 1024, 512][tier];
+    $SCNShadowCap.size = [2048, 1024, 1024][tier];      // (round 25: the weakest tier draws the game's own 1024 shadow map too - a depth-only pass, cheap on any GPU; 512 gave blocky shadow edges)
+    if (typeof $SCNTex !== 'undefined') $SCNTex.maxAniso = tier >= 2 ? 4 : 8;      // (round 25: the road and roofs stay sharp into the distance on tiers 0-1; textures made from here on)
     this.fpsCap = tier >= 2 ? 30 : 60;
     for (const v of $SCNLoop.views) v.$sizeDirty = true;
   },
 };
 /** ONE quality controller (web): a ladder of levels, each a machine tier ($SCNPerf), a picture level ($SCNAuto) and the game's
  *  own pace step (Game.fitToHeat reads $SCNQuality.pace; its keepPace no longer decides):
- *    0 [0,0,0] · 1 [0,1,0] · 2 [1,1,1] · 3 [1,2,1] · 4 [2,2.5,2] · 5 [2,2.75,2] · 6 [2,3,2] · 7 [2,4,3]   (4-7 are 30 fps)
+ *    0 [0,0,0 sharp] · 1 [0,0,0] · 2 [0,1,0] · 3 [1,1,1] · 4 [1,2,1] · 5 [1,2.5,1] · 6 [1,2.75,1] · 7 [2,2.5,2] · 8 [2,2.75,2] · 9 [2,3,2] · 10 [2,4,3]   (7-10 are 30 fps)
+ *  Round 25: rung 0 is new (the old top rung at up to 2 pixels a point instead of 1.5: a fast machine with a Retina display climbs
+ *  to it when frames hold; a machine boots at 1 / 3 / 9 by its tier). Rungs 5 and 6 are new: 60 fps with no post effects at 85% / 70% of the display's pixels, for the machine that holds
+ *  30 fps with room to spare but could not pay for the post effects of rung 3 (the step from 30 to 60 fps asked for loop work
+ *  under 6.7 ms; into rung 5 it asks for under 9.2 ms). Saved levels use new keys (webQualityLevel3...): the numbers moved.
  *  Round 22: rungs 4 and 5 are new (a sharper picture at 30 fps); a very weak machine still boots at the old picture (now 6) and
  *  climbs only while frames stay steady. A step up is judged against the frame rate of the rung it goes to; a step up that fails
  *  is taken back after one bad window, and the rung it failed on is remembered for 3 days ("webQualityFloor").
@@ -6199,18 +6205,19 @@ const $SCNPerf = {
  *  run turns into a slideshow. Up one level: 6 quiet windows running (12 s, under 4% late, loop work under 40% of the frame) and
  *  15 s since the last step down; an up step that fails within 10 s is not tried again this launch. 3 s after any step are ignored.
  *  The level reached is kept (UserDefaults "webQualityLevel"); the next launch starts one level better (never above the boot guess).
- *  Settings: UserDefaults "webQuality" = auto (default) | high (level 0, fixed) | balanced (2, fixed) | saver (the last level, fixed: lowest tier,
- *  30 fps). Re-read on the 'webQualityChanged' notification. `?perf=0|1|2` fixes levels 0/2/4; `?quality=fixed` keeps the start
+ *  Settings: UserDefaults "webQuality" = auto (default) | high (the top level, fixed) | balanced (3, fixed) | saver (the last level, fixed: lowest tier,
+ *  30 fps). Re-read on the 'webQualityChanged' notification. `?perf=0|1|2` fixes levels 1/3/9; `?quality=fixed` keeps the start
  *  level; `?quality=N` fixes the picture level N (0-4) on top of the tier. */
 const $SCNQuality = {
-  LADDER: [[0, 0, 0], [0, 1, 0], [1, 1, 1], [1, 2, 1], [2, 2.5, 2], [2, 2.75, 2], [2, 3, 2], [2, 4, 3]], MAX: 7,
+  LADDER: [[0, 0, 0, 2], [0, 0, 0], [0, 1, 0], [1, 1, 1], [1, 2, 1], [1, 2.5, 1], [1, 2.75, 1], [2, 2.5, 2], [2, 2.75, 2], [2, 3, 2], [2, 4, 3]], MAX: 10, WEAK: 9, top: 0,
   level: -1, boot: 0, floor: 0, fixed: false, mode: 'auto', pace: 0, urlFixed: false, urlAuto: null, started: false,
   t: 0, n: 0, late: 0, work: 0, bad: 0, good: 0, quietUntil: 0, downAt: -1e9, upAt: -1e9, upFrom: -1, steps: [],
   start(bootTier) {
-    this.started = true; this.boot = [0, 2, 6][bootTier];
+    this.started = true; this.boot = [1, 3, this.WEAK][bootTier];
+    this.top = (globalThis.devicePixelRatio || 1) > 1.5 ? 0 : 1;      // (rung 0 only differs on a display with more than 1.5 pixels a point)
     const qs = typeof location !== 'undefined' ? new globalThis.URLSearchParams(location.search) : null;
     const perf = qs?.get('perf'), q = qs?.get('quality');
-    if (perf != null && perf !== '' && !isNaN(+perf)) { this.urlFixed = true; this.boot = [0, 2, 6][Math.max(0, Math.min(2, +perf | 0))]; }
+    if (perf != null && perf !== '' && !isNaN(+perf)) { this.urlFixed = true; this.boot = [1, 3, this.WEAK][Math.max(0, Math.min(2, +perf | 0))]; }
     if (q === 'fixed') this.urlFixed = true; else if (q != null && q !== '' && !isNaN(+q)) { this.urlFixed = true; this.urlAuto = Math.max(0, Math.min(4, +q | 0)); }
     this.readSetting(true);
     if (!this.$watch && typeof NotificationCenter !== 'undefined') {
@@ -6226,11 +6233,11 @@ const $SCNQuality = {
     if (!first && mode === this.mode) return;
     this.mode = mode;
     if (this.urlFixed) { this.fixed = true; if (first) this.apply(this.boot, 'url'); return; }
-    if (mode === 'high' || mode === 'balanced' || mode === 'saver') { this.fixed = true; this.apply({ high: 0, balanced: 2, saver: this.MAX }[mode], 'setting ' + mode); return; }
+    if (mode === 'high' || mode === 'balanced' || mode === 'saver') { this.fixed = true; this.apply({ high: this.top, balanced: 3, saver: this.MAX }[mode], 'setting ' + mode); return; }
     this.fixed = false; this.floor = 0;
-    let saved = -1; try { saved = UserDefaults.standard.object({ forKey: 'webQualityLevel2' }) != null ? UserDefaults.standard.integer({ forKey: 'webQualityLevel2' }) : -1; } catch { }
+    let saved = -1; try { saved = UserDefaults.standard.object({ forKey: 'webQualityLevel3' }) != null ? UserDefaults.standard.integer({ forKey: 'webQualityLevel3' }) : -1; } catch { }
     try {                                                                 // a rung that failed here in the last 3 days is not tried again
-      const f = UserDefaults.standard.object({ forKey: 'webQualityFloor' }) != null ? UserDefaults.standard.integer({ forKey: 'webQualityFloor' }) : 0, at = UserDefaults.standard.double({ forKey: 'webQualityFloorAt' });
+      const f = UserDefaults.standard.object({ forKey: 'webQualityFloor3' }) != null ? UserDefaults.standard.integer({ forKey: 'webQualityFloor3' }) : 0, at = UserDefaults.standard.double({ forKey: 'webQualityFloorAt3' });
       if (f > 0 && Date.now() - at < 3 * 86400e3) this.floor = Math.min(this.MAX, f);
     } catch { }
     // The first launch starts at the boot guess. Later ones start where the last one settled if that was sharper than the guess
@@ -6243,6 +6250,7 @@ const $SCNQuality = {
     const [tier, auto, pace] = this.LADDER[level], was = this.level, sameTier = was >= 0 && this.LADDER[was][0] === tier;
     this.level = level; this.pace = pace;
     $SCNPerf.set(tier); $SCNAuto.set(this.urlAuto ?? auto);
+    if (this.LADDER[level][3]) SCNView.$maxPixelRatio = this.LADDER[level][3];      // (rung 0: every pixel of a Retina display, up to 2 a point)
     this.t = 0; this.n = 0; this.late = 0; this.work = 0; this.bad = 0; this.good = 0;
     this.quietUntil = performance.now() + (sameTier ? 1500 : 3000);      // (only the picture's size changed: nothing to compile)
     if (ProcessInfo.$heat !== tier) ProcessInfo.$setHeat(tier);      // (posts the thermal notification: the game's fitToHeat)
@@ -6265,7 +6273,8 @@ const $SCNQuality = {
     // Room for the rung above? A rung of the same tier only draws more pixels (the graphics card's work, which only trying shows):
     // the loop's own work just has to sit inside this frame, 75% of it. A rung of a faster tier halves the frame: 40% of a 60 fps frame.
     const up = this.level > 0 ? this.LADDER[this.level - 1] : null, sameUp = up != null && up[0] === this.LADDER[this.level][0];
-    this.good = late < 0.04 && w < (sameUp ? 0.75 * budget : 400 / (up != null && up[0] >= 2 ? 30 : 60)) ? this.good + 1 : 0;
+    const light = up != null && up[1] >= 2.5;                               // (round 25) a rung without post effects: 55% of its frame is room enough (a failed try is taken back after one window)
+    this.good = late < 0.04 && w < (sameUp ? 0.75 * budget : (light ? 550 : 400) / (up != null && up[0] >= 2 ? 30 : 60)) ? this.good + 1 : 0;
     const trial = this.upFrom >= 0 && now - this.upAt < 12000;              // just stepped up: one bad window takes it back
     if ((this.bad >= (trial ? 1 : 2) || late > 0.45) && this.level < this.MAX) {
       // It also failed if it held the 12 s but fell within 90 s, twice: without this the ladder swings between two rungs all run.
@@ -6273,26 +6282,29 @@ const $SCNQuality = {
       if (trial || swung) {                                                 // the level above failed: not again (and not for 3 days)
         this.swing = 0;
         this.floor = Math.max(this.floor, this.upFrom);
-        try { UserDefaults.standard.set(this.floor, { forKey: 'webQualityFloor' }); UserDefaults.standard.set(Date.now(), { forKey: 'webQualityFloorAt' }); } catch { }
+        try { UserDefaults.standard.set(this.floor, { forKey: 'webQualityFloor3' }); UserDefaults.standard.set(Date.now(), { forKey: 'webQualityFloorAt3' }); } catch { }
       }
       this.downAt = now; this.upFrom = -1;
       this.apply(this.level + 1, `${Math.round(late * 100)}% of frames late`);
-      try { UserDefaults.standard.set(this.level, { forKey: 'webQualityLevel2' }); } catch { }
+      try { UserDefaults.standard.set(this.level, { forKey: 'webQualityLevel3' }); } catch { }
       return;
     }
-    if (this.good >= 6 && this.level > this.floor && now - this.downAt > 15000) {
+    if (this.good >= 6 && this.level > Math.max(this.floor, this.top) && now - this.downAt > 15000) {
       this.upAt = now; this.upFrom = this.level;
       this.apply(this.level - 1, `headroom: ${Math.round(late * 100)}% late, ${w.toFixed(1)} ms work`);
-      try { UserDefaults.standard.set(this.level, { forKey: 'webQualityLevel2' }); } catch { }
+      try { UserDefaults.standard.set(this.level, { forKey: 'webQualityLevel3' }); } catch { }
     }
   },
 };
 const $SCNClear = new THREE.Color();
 const $SCNPrepGeo = { g: null };
 /** Textures of prepared objects, uploaded to the GPU a few per frame after rendering (about 4 ms a frame), so the first frame that
- *  shows a new city does not upload all its 2048 px pictures at once (0.3-0.5 s at a door on a Chromebook). */
+ *  shows a new city does not upload all its 2048 px pictures at once (0.3-0.5 s at a door on a Chromebook).
+ *  Round 25: a picture file (an <img>) is first turned into an ImageBitmap, which the browser decodes off the main thread; the
+ *  upload from the bitmap is a plain copy. Uploading the <img> itself decoded it right there: 30-85 ms for each 1024 px picture
+ *  on a slow laptop, the stutters of a new city. Two decode at a time; the bitmap is closed as soon as its texture is uploaded. */
 const $SCNTexQueue = {
-  list: [], seen: new WeakSet(), r: null,
+  list: [], seen: new WeakSet(), r: null, flying: 0, ready: [], off: false,
   KEYS: ['map', 'emissiveMap', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'alphaMap', 'lightMap', 'bumpMap', 'specularMap', 'clearcoatMap'],
   add(r, root) {
     this.r = r;
@@ -6301,12 +6313,23 @@ const $SCNTexQueue = {
       for (const u of Object.values(ms[0].uniforms ?? {})) { const t = u?.value; if (t && t.isTexture && !t.isRenderTargetTexture && !this.seen.has(t)) { this.seen.add(t); this.list.push(t); } } });
   },
   step() {
-    if (!this.list.length || !this.r) return;
-    const t0 = performance.now();
-    while (this.list.length && performance.now() - t0 < 4) {
+    $SCNTex.sweep();
+    if (!this.r || (!this.list.length && !this.ready.length)) return;
+    const props = this.r.properties, bitmaps = !this.off && typeof createImageBitmap === 'function' && typeof HTMLImageElement !== 'undefined';
+    while (this.list.length && this.flying < 2 && this.ready.length < 4) {
       const t = this.list.shift(); this.seen.delete(t);
       const img = t.image; if (!img || (img.complete === false) || (img.width === 0)) continue;      // (not arrived: uploaded when first drawn)
-      try { this.r.initTexture(t); } catch (e) { $scnLogOnce(e); }
+      if (t.version > 0 && props.get(t).__version === t.version) continue;                            // (drawn already)
+      if (!bitmaps || !(img instanceof HTMLImageElement) || t.flipY || t.premultiplyAlpha || !$SCNTex.canBmp(img)) { this.ready.push([t, img, null]); continue; }
+      this.flying++;
+      $SCNTex.decode(img).then(bmp => { this.flying--; this.ready.push([t, img, bmp]); });
+    }
+    const t0 = performance.now();
+    while (this.ready.length && performance.now() - t0 < 4) {
+      const [t, img, bmp] = this.ready.shift(), src = t.source;
+      if (src.data !== img || (t.version > 0 && props.get(t).__version === t.version)) { if (bmp) bmp.close(); continue; }      // (the picture changed, or it was drawn meanwhile)
+      try { if (bmp) src.data = bmp; this.r.initTexture(t); } catch (e) { $scnLogOnce(e); }
+      finally { if (bmp) { src.data = img; bmp.close(); } }
     }
   },
 };
@@ -6339,7 +6362,7 @@ const $SCNLoop = {
 // mirrored nodes, skinned/dynamic/line geometry are left alone.
 
 if (typeof location !== 'undefined' && new globalThis.URLSearchParams(location.search).get('batch') === '0') $SCNBatch.off = true;      // (`?batch=0`: both off, to compare)
-Object.assign($SCNBatch, { q: [], minAge: 0.35, retryAge: 1.0, quiet: 1.5, chunkVerts: 12000, maxPieces: 4000, again: 1.0, movedSecs: new Set(), built: 0, broken: 0, ms: 0, maxMs: 0 });
+Object.assign($SCNBatch, { q: [], minAge: 0.35, retryAge: 1.0, quiet: 1.5, chunkVerts: 12000, maxPieces: 4000, again: 1.0, movedSecs: new Set(), hid: new Set(), cand: [], hidIt: null, skipOff: typeof location !== 'undefined' && new globalThis.URLSearchParams(location.search).get('skip') === '0', built: 0, broken: 0, ms: 0, maxMs: 0 });
 
 /** Game seam: a section of course has been laid below `node` (World.spawnSection & co). */
 function $scnBatchLater(node) { if (!node || node.$batchQ) return; node.$batchQ = true; node.$batchAt = SCNFrame.time; $SCNBatch.q.push(node); }
@@ -6418,12 +6441,12 @@ function $scnBatchBuild(sec) {
     }
     if (verts >= B.chunkVerts || (!k && pieces.size)) {
       const made = $scnBatchChunk(sec, so, pieces, kidsIn);
-      for (const kk of kidsIn) if (!$scnBatchOpen(kk)) kk.$batFull = made ?? (sec.$batNone ??= { dead: false });
+      for (const kk of kidsIn) if (!$scnBatchOpen(kk)) { kk.$batFull = made ?? (sec.$batNone ??= { dead: false }); $SCNBatch.cand.push(kk); }
       pieces = new Map(); kidsIn = []; verts = 0;
       if (k && i + 1 < kids.length && !sec.$batchQ) { sec.$batchQ = true; sec.$batchAt = -1e9; B.q.unshift(sec); return; }      // one chunk a frame: the rest next frame
     }
   }
-  for (const kk of kidsIn) if (!$scnBatchOpen(kk)) kk.$batFull = sec.$batNone ??= { dead: false };      // (walked, nothing to merge, no chunk made)
+  for (const kk of kidsIn) if (!$scnBatchOpen(kk)) { kk.$batFull = sec.$batNone ??= { dead: false }; $SCNBatch.cand.push(kk); }      // (walked, nothing to merge, no chunk made)
   // Round 24: while any kid still has a mesh that is not merged (its shape or picture came late, it was fading in, nothing shared
   // its material yet), the section is looked at again: 2 s on, then 4, then every 8 (a chunk made starts the count again).
   if (kids.some(k => k.$obj !== null && !(k.$batFull && !k.$batFull.dead))) { sec.$batchIdle = (sec.$batchIdle ?? 0) + 1; $scnBatchAgain(sec, Math.min(8, 2 ** sec.$batchIdle)); }
@@ -6505,7 +6528,7 @@ function $scnUnbatch(bat, why) {
   for (const o of bat.objs) { o.removeFromParent(); o.geometry.dispose(); }
   for (const mesh of bat.meshes.keys()) {
     mesh.$bat = null; if (mesh.$node && mesh.$node.$mesh === mesh) mesh.visible = true;
-    for (let o = mesh.parent, i = 0; o && i < 9; o = o.parent, i++) { const nn = o.$node; if (nn && nn.$parent === bat.sec) { nn.$batFull = null; break; } }      // (round 25 review: the kid may be marked full by a LATER chunk; its meshes from this one are plain again)
+    for (let o = mesh.parent, i = 0; o && i < 9; o = o.parent, i++) { const nn = o.$node; if (nn && nn.$parent === bat.sec) { nn.$batFull = null; if (nn.$batHid) $scnBatchShow(nn); break; } }      // (round 25 review: the kid may be marked full by a LATER chunk; its meshes from this one are plain again)
   }
   const s = bat.sec; if (s.$bats) { const i = s.$bats.indexOf(bat); if (i >= 0) s.$bats.splice(i, 1); }
   for (const n of bat.nodes) if (n.$bat === bat) { let other = null; if (s.$bats) for (const x of s.$bats) if (!x.dead && x.nodes.has(n)) { other = x; break; } n.$bat = other; }      // (round 24: a node may stand in several chunks)
@@ -6518,7 +6541,7 @@ function $scnUnbatch(bat, why) {
 function $scnBatchFresh(n) {
   if ($SCNBatch.off) return;
   for (let a = n, i = 0; a && i < 8; a = a.$parent, i++) {
-    if (a.$batFull) { a.$batFull = null; const sec = a.$parent; if (sec) { sec.$batchIdle = 0; $scnBatchAgain(sec, $SCNBatch.again); } return; }
+    if (a.$batFull) { a.$batFull = null; if (a.$batHid) $scnBatchShow(a); const sec = a.$parent; if (sec) { sec.$batchIdle = 0; $scnBatchAgain(sec, $SCNBatch.again); } return; }
     if (a.$bats || a.$batNone) { a.$batchIdle = 0; $scnBatchAgain(a, $SCNBatch.again); return; }      // (round 25 review: a kid added after the section's last build)
   }
 }
@@ -6593,7 +6616,7 @@ function $scnBatchTouch(n) {
     if (b.detached !== was && (b.detached >= Math.max(3, (b.meshes.size + b.detached) / 4) || b.meshes.size === 0)) $scnUnbatch(b);
   }
   // (round 24) the section's kid it stands under has a plain mesh again: a later build may take it (once it has been still a while)
-  for (let a = n, i = 0; a && a !== sec && i < 8; a = a.$parent, i++) if (a.$batFull) { a.$batFull = null; break; }
+  for (let a = n, i = 0; a && a !== sec && i < 8; a = a.$parent, i++) if (a.$batFull) { a.$batFull = null; if (a.$batHid) $scnBatchShow(a); break; }
   $scnBatchAgain(sec, 1.0);
 }
 
@@ -6604,6 +6627,9 @@ function $scnBatchTouch(n) {
 // pixels) so its program is compiled before the originals hide.
 const $SCNInst = { nodes: new Set(), groups: new Map(), hidden: new Set(), off: false, warm: 45 };
 function $scnInstanced(n) { $SCNInst.nodes.add(n); }
+/** A whole thing that may move (an obstacle): each of its nodes with a shape. Copies that share shape and material (the crates)
+ *  are then drawn as one; the rest stay as they are (a group needs 4). */
+function $scnInstancedTree(n, depth = 0) { if (n.geometry) $SCNInst.nodes.add(n); if (depth < 6) for (const k of n.$kids ?? n.childNodes ?? []) $scnInstancedTree(k, depth + 1); }
 function $scnInstPump(view) {
   const I = $SCNInst, scene = view && view.$scene3; if (!scene) return;
   for (const m of I.hidden) m.visible = true;
@@ -6626,7 +6652,9 @@ function $scnInstPump(view) {
   for (const [key, g] of I.groups) {
     if (g.n < 4) { if (g.im) g.im.count = 0; if (g.n === 0 && g.im && g.idle++ > 600) { g.im.removeFromParent(); g.im.dispose(); I.groups.delete(key); } continue; }
     g.idle = 0;
-    if (g.n > g.cap) { if (g.im) { g.im.removeFromParent(); g.im.dispose(); } g.cap = Math.max(64, g.n * 2); g.im = new THREE.InstancedMesh(g.geo, g.mat, g.cap); g.im.frustumCulled = false; g.im.castShadow = g.cast; g.im.receiveShadow = true; g.im.renderOrder = g.order; g.im.matrixAutoUpdate = false; g.im.$batchMesh = true; g.im.instanceMatrix.setUsage(THREE.DynamicDrawUsage); g.age = 0; }
+    if (g.n > g.cap) { if (g.im) { g.im.removeFromParent(); g.im.dispose(); } g.cap = Math.max(64, g.n * 2); g.im = new THREE.InstancedMesh(g.geo, g.mat, g.cap); g.im.frustumCulled = false; g.im.castShadow = g.cast;
+      if (g.cast) g.im.customDepthMaterial = I.depthMat ??= new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });      // (its own: three keeps ONE depth material for all shadows and re-checks its program at every switch between instanced and plain)
+      g.im.receiveShadow = true; g.im.renderOrder = g.order; g.im.matrixAutoUpdate = false; g.im.$batchMesh = true; g.im.instanceMatrix.setUsage(THREE.DynamicDrawUsage); g.age = 0; }
     if (g.im.parent !== scene) scene.add(g.im);
     const arr = g.im.instanceMatrix.array;
     for (let i = 0; i < g.n; i++) { const m = g.list[i]; m.updateWorldMatrix(true, false); arr.set(m.matrixWorld.elements, i * 16); }
@@ -6636,7 +6664,45 @@ function $scnInstPump(view) {
   }
 }
 
-if (typeof SCNFrame !== 'undefined' && SCNFrame.onUpdate) SCNFrame.onUpdate(v => { $scnBatchPump(); $scnInstPump(v); });
+// Round 25 (web speed): a section's kid whose every mesh is merged draws nothing itself, yet three still walked it and everything
+// under it three times a frame (world matrices, the list of things to draw, the shadow casters): about 45% of all the objects it
+// visits. Such a kid's object is switched off (`visible = false`: three passes a hidden subtree by), and on again the moment that
+// stops being true. "Inert" means: under it only groups and meshes hidden by a live chunk; no light, camera, bone, particles,
+// actions, constraints, nothing the game itself hid, nothing instanced. Guards: (1) every place that clears a kid's $batFull (a touch, an unbatch, a new mesh) shows it at once, and the game's own
+// isHidden setter writes `visible` itself; (2) in the pump, a full re-check of 24 hidden kids a frame, round robin (a change no
+// hook reports, e.g. particles added under it, shows within a second); (3) `?skip=0` / $SCNBatch.skipOff switches it all off.
+function $scnBatchInert(o, top) {
+  const n = o.$node;
+  if (n && (n.$acts || (n.$cons && n.$cons.length) || n.$light || n.$cam || n.$skinner || n.$morpher || (n.$ps && n.$ps.length) || n.$noBatch)) return false;
+  if (o !== top) {
+    if (o.visible === false) return o.isMesh === true && !!o.$bat && !o.$bat.dead;
+    if (o.isMesh || o.isPoints || o.isLine || o.isSprite || o.isLight || o.isCamera || o.isBone || o.$extra) return false;
+  } else if (o.isMesh || o.isLight || o.isCamera) return false;
+  const ch = o.children; for (let i = 0; i < ch.length; i++) if (!$scnBatchInert(ch[i], top)) return false;
+  return true;
+}
+function $scnBatchShow(k) { $SCNBatch.hid.delete(k); k.$batHid = false; if (k.$obj) k.$obj.visible = !k.$hidden; }
+function $scnBatchSkipPump() {
+  const B = $SCNBatch, hid = B.hid;
+  if (B.off || B.skipOff) { if (hid.size) for (const k of [...hid]) $scnBatchShow(k); B.cand.length = 0; return; }
+  if (hid.size) {                                                                                       // the rolling re-check, 24 a frame
+    if (!B.hidIt) B.hidIt = hid.values();
+    for (let i = 0; i < 24; i++) {
+      const r = B.hidIt.next(); if (r.done) { B.hidIt = null; break; }
+      const k = r.value, o = k.$obj; if (!k.$batHid) continue;
+      if (o === null || o.visible) { hid.delete(k); k.$batHid = false; continue; }                     // gone, or something showed it: theirs again
+      if (!k.$batFull || k.$batFull.dead || k.$hidden || !k.$parent || k.$op !== 1 || !$scnBatchInert(o, o)) $scnBatchShow(k);
+    }
+  } else B.hidIt = null;
+  const c = B.cand;
+  for (let i = 0; i < 40 && c.length; i++) {
+    const k = c.pop(), o = k.$obj;
+    if (!o || k.$batHid || !o.visible || k.$hidden || !k.$parent || !k.$batFull || k.$batFull.dead || k.$op !== 1) continue;
+    if ($scnBatchInert(o, o)) { o.visible = false; k.$batHid = true; hid.add(k); B.hidIt = null; }
+  }
+}
+
+if (typeof SCNFrame !== 'undefined' && SCNFrame.onUpdate) SCNFrame.onUpdate(v => { $scnBatchPump(); $scnBatchSkipPump(); $scnInstPump(v); });
 // scenekit-materials 1/2: SCNMaterial, SCNMaterialProperty, textures from UIImage, and SceneKit shader modifiers converted to GLSL.
 // Reference: docs/compat/scenekit-materials.md. Seam (docs/compat/scenekit-graph.md): material.$three(opacity, vertexColors) →
 // THREE.Material kept in step; material.$addOwner(fn) → unsubscribe (fn() when the THREE object had to be replaced).
@@ -6682,15 +6748,36 @@ const $SCNTex = {
       // One THREE.Source per picture and texture settings (shared by the slots with the same settings). When the picture changes
       // (the 1x1 white placeholder → the loaded picture) every Source is replaced and its textures disposed: WebGL2 textures are
       // allocated once at their first size (texStorage2D), so a bigger picture uploaded into the placeholder's texture stayed white.
-      e = { h, srcs: new Map(), texs: new Set(), refs: 0, alpha: null, unsub: null, ready: !!(h.$ready && h.$el) };
-      const data = () => e.ready && h.$el ? h.$el : $SCNTex.placeholder();
-      e.src = key => { let s = e.srcs.get(key); if (!s) e.srcs.set(key, s = new THREE.Source(data())); return s; };
-      e.unsub = h.$onChange(() => {
+      // Round 25: a picture FILE (an <img>) is handed to the GPU as an ImageBitmap, which the browser decodes off the main thread
+      // (uploading the <img> itself decodes it during the upload: 30-85 ms for 1024 px on a slow laptop, a stutter each). The
+      // bitmap lives only until its textures are uploaded ($SCNTex.sweep); keys with flipY (second letter 'f') keep the <img>.
+      e = { h, srcs: new Map(), texs: new Set(), refs: 0, alpha: null, unsub: null, ready: !!(h.$ready && h.$el), bmp: null, bmpAt: 0, stamp: 0 };
+      const data = key => !(e.ready && h.$el) ? $SCNTex.placeholder() : e.bmp && key[1] !== 'f' ? e.bmp : h.$el;
+      e.src = key => { let s = e.srcs.get(key); if (!s) e.srcs.set(key, s = new THREE.Source(data(key))); return s; };
+      const swap = () => {
         e.ready = !!(h.$ready && h.$el); e.alpha = null;
-        for (const k of [...e.srcs.keys()]) e.srcs.set(k, new THREE.Source(data()));
+        for (const k of [...e.srcs.keys()]) e.srcs.set(k, new THREE.Source(data(k)));
         for (const t of e.texs) { t.dispose(); t.source = e.src(t.$scnKey); t.version++; }
         for (const t of e.texs) if (t.$scnOwner) t.$scnOwner.$touch();
+      };
+      e.unsub = h.$onChange(() => {
+        $SCNTex.dropBmp(e);
+        const stamp = ++e.stamp, el = h.$ready && h.$el;
+        if (el && $SCNTex.canBmp(el)) {                 // the picture arrived: decoded first, shown a moment later (it was the placeholder until now)
+          $SCNTex.decode(el).then(bmp => { if (stamp !== e.stamp || e.refs <= 0) { if (bmp) bmp.close(); return; } if (bmp) $SCNTex.keepBmp(e, bmp); swap(); });
+          return;
+        }
+        swap();
       });
+      if (e.ready && $SCNTex.canBmp(h.$el)) {           // the picture is here already: decoded meanwhile, used by every texture not uploaded yet
+        const stamp = e.stamp, el = h.$el;
+        $SCNTex.decode(el).then(bmp => {
+          if (!bmp) return;
+          if (stamp !== e.stamp || e.refs <= 0 || e.bmp || h.$el !== el) { bmp.close(); return; }
+          $SCNTex.keepBmp(e, bmp);
+          for (const [k, s] of e.srcs) if (k[1] !== 'f' && s.data === el && !$SCNTex.uploaded(e, s)) s.data = bmp;
+        });
+      }
       $SCNTex.entries.set(h, e);
     }
     e.refs++;
@@ -6698,7 +6785,42 @@ const $SCNTex = {
   },
   release(e) {
     if (--e.refs > 0) return;
-    e.unsub?.(); $SCNTex.entries.delete(e.h);
+    e.unsub?.(); $SCNTex.entries.delete(e.h); $SCNTex.dropBmp(e);
+  },
+  // (round 25) the decoded copies of picture files waiting for their upload: at most 32 megapixels of them, each for at most 12 s
+  bmps: new Set(), bmpPx: 0,
+  canBmp(el) {
+    return !$SCNTexQueue.off && typeof createImageBitmap === 'function' && typeof HTMLImageElement !== 'undefined' && el instanceof HTMLImageElement &&
+      el.complete && el.naturalWidth > 0 && $SCNTex.bmpPx + el.naturalWidth * el.naturalHeight <= 32e6;
+  },
+  decode(el) {
+    const px = el.naturalWidth * el.naturalHeight; $SCNTex.bmpPx += px;      // (counted from the start of the decode)
+    // From the file's BYTES (a Blob): Chrome decodes that on another thread. createImageBitmap(<img>) decodes on the main thread
+    // (measured: slower than the upload it was meant to spare). The file comes from the browser's cache: the <img> just loaded it.
+    let p; try { const url = el.currentSrc || el.src; p = !url ? Promise.resolve(null) : fetch(url).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.blob(); }).then(b => createImageBitmap(b, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' })); } catch { p = Promise.resolve(null); }
+    return p.then(b => { if (b) b.$px = px; else $SCNTex.bmpPx -= px; if (b) { const c = b.close.bind(b); b.close = () => { if (b.$px) { $SCNTex.bmpPx -= b.$px; b.$px = 0; } c(); }; } return b; }, () => { $SCNTex.bmpPx -= px; return null; });
+  },
+  keepBmp(e, bmp) { e.bmp = bmp; e.bmpAt = performance.now(); $SCNTex.bmps.add(e); },
+  dropBmp(e) {
+    const b = e.bmp; if (!b) return;
+    for (const s of e.srcs.values()) if (s.data === b) s.data = e.h.$el ?? $SCNTex.placeholder();      // (uploaded already: three reads it again only if the texture is re-made)
+    e.bmp = null; $SCNTex.bmps.delete(e); b.close();
+  },
+  /** Whether a texture of this Source is on the GPU already. */
+  uploaded(e, s) {
+    const props = $SCNTexQueue.r && $SCNTexQueue.r.properties; if (!props) return false;
+    for (const t of e.texs) if (t.source === s && props.get(t).__version === t.version) return true;
+    return false;
+  },
+  /** Every frame ($SCNTexQueue.step): a decoded copy goes once all its textures are uploaded, or after 12 s. */
+  sweep() {
+    if (!$SCNTex.bmps.size) return;
+    const now = performance.now(), props = $SCNTexQueue.r && $SCNTexQueue.r.properties;
+    for (const e of [...$SCNTex.bmps]) {
+      let done = now - e.bmpAt > 12000;
+      if (!done && props && e.texs.size && now - e.bmpAt > 500) { done = true; for (const t of e.texs) if (t.source.data === e.bmp && props.get(t).__version !== t.version) { done = false; break; } }
+      if (done) $SCNTex.dropBmp(e);
+    }
   },
   /** Whether a picture has an alpha channel worth blending (jpg: no; opaque canvas: no). */
   hasAlpha(e) {
@@ -11491,7 +11613,8 @@ extend(UIColor, class {
 
 /// Randomness for the course. Seeded modes (Sprint, Daily) lay out the same rooftops every time; with no seed it is truly random.
 class Dice {
-  static seed(s) { Dice.state = s == null ? null : (u64(u64(s) * 0x9E3779B97F4A7C15n) | 1n); }
+  static seed(s) { if (s == null) { const t = UserDefaults.standard.integer({forKey: "testSeed"}); if (t > 0) s = t; }      /* (web test switch `&testSeed=7`: the same course every run, for fair speed comparisons) */
+    Dice.state = s == null ? null : (u64(u64(s) * 0x9E3779B97F4A7C15n) | 1n); }
   static next() {
     let s = Dice.state; if (s == null) return UInt64.random(0n, UInt64.max);
     s = u64(s + 0x9E3779B97F4A7C15n); Dice.state = s;
@@ -16498,7 +16621,7 @@ extend(Game, class {
   /// Runs at 120 frames a second where the screen and the phone can keep it up; where they cannot, a steady 60 is smoother than a wobbly 90.
   measureFrameRate(raw) {
     if (DEBUG) {
-      if (raw > 0.025 && (this.phase === Phase.playing || this.phase === Phase.starting)) { NSLog("BR hitch %.0f ms at %.1f s (%@%@)", raw * 1000, this.runTime, this.switchTo != null ? "switching " : "", this.themeQueue.isEmpty ? "" : "staging"); }
+      if (raw > ($SCNPerf.fpsCap <= 30 ? 0.05 : 0.025) && (this.phase === Phase.playing || this.phase === Phase.starting)) { NSLog("BR hitch %.0f ms at %.1f s (%@%@)", raw * 1000, this.runTime, this.switchTo != null ? "switching " : "", this.themeQueue.isEmpty ? "" : "staging"); }
       if (this.phase === Phase.playing) {                                  // logged so a self-play run shows whether any frames are being dropped
         this.perfT += raw; this.perfN += 1; this.perfWorst = max(this.perfWorst, raw); if (raw > 0.025) { this.perfSlow += 1; }
         if (this.perfT >= 15) { NSLog("BR perf avg %.1f ms, worst %.1f ms, %d of %d frames over 25 ms", this.perfT / this.perfN * 1000, this.perfWorst * 1000, this.perfSlow, this.perfN); this.perfT = 0; this.perfN = 0; this.perfWorst = 0; this.perfSlow = 0; }
@@ -32058,7 +32181,7 @@ class World extends SwiftObject {
     const holder = new SCNNode(); holder.simdPosition = p; sec.addChildNode(holder);
     for (let layer = 0; layer < layers; layer++) { for (let row = 0; row < 2; row++) {
       const c = Models.node("crate", {fit: V3(1.64, 0.5, 0.64), stretch: true, yaw: PI / 2 + Dice.float(-0.03, 0.03)}); if (c == null) continue;
-      c.simdPosition = V3(Dice.float(-0.03, 0.03), layer * 0.5, (row - 0.5) * 0.65); holder.addChildNode(c);
+      c.simdPosition = V3(Dice.float(-0.03, 0.03), layer * 0.5, (row - 0.5) * 0.65); holder.addChildNode(c); c.$noBatch = true; $scnInstancedTree(c);      /* (web: 2,400 triangles each, all the same: every crate in sight is one draw, 43-scenekit-batch.js) */
     } }
     const label = new SCNPlane({width: 0.5, height: 0.36}); label.materials = [this.labelMat];
     const ln = new SCNNode({geometry: label}); ln.simdPosition = V3(0, 0.25, -0.66); ln.simdEulerAngles = V3(0, PI, 0); ln.castsShadow = false; holder.addChildNode(ln);
@@ -34801,7 +34924,7 @@ extend(World, class {
     for (let i = w; i < this.walls.count; i++) { this.walls[i].gen = this.serial; }
     for (let i = h; i < this.hints.count; i++) { this.hints[i].gen = this.serial; }
     for (let i = s; i < this.sections.count; i++) { this.sections[i].gen = this.serial; }
-    for (const o of this.obstacles) { if (!(o.gen === 0)) continue; o.gen = this.serial; if (o.node) o.node.$noBatch = true; }      // ($noBatch, web: what moves stays out of the static batches, 43-scenekit-batch.js)
+    for (const o of this.obstacles) { if (!(o.gen === 0)) continue; o.gen = this.serial; if (o.node) o.node.$noBatch = o.motion != null; }      // ($noBatch, web: what moves stays out of the static batches, 43-scenekit-batch.js; round 25: one that stands still joins them, and leaves by itself if it is ever moved)
     if (this.sections.count > s && this.warpLeft <= 0 && !this.afterWarp) { this.sections[this.sections.count - 1].after = [this.cursorZ, this.cursorY, this.count, this.freeLane, this.nextPower, this.lastPower, this.nextLetter, this.letterCursor, this.warpCheck, this.nextDoor]; }
   }
 
@@ -40281,7 +40404,7 @@ function $webFitter(W, sel, prop) {
 const $Save = {
   PREFIX: 'BRUCE1-',
   /** Kept per computer, never moved: the picture quality that suits this machine, the first-visit tour. */
-  DEVICE: new Set(['webQuality', 'webQualityLevel', 'webQualityLevel2', 'webQualityFloor', 'webQualityFloorAt', 'webTourDone']),
+  DEVICE: new Set(['webQuality', 'webQualityLevel', 'webQualityLevel2', 'webQualityFloor', 'webQualityFloorAt', 'webQualityLevel3', 'webQualityFloor3', 'webQualityFloorAt3', 'webTourDone']),
   /** A value bigger than this (its JSON) stays out of a code (pictures, blobs), and the summary names it. */
   BIG: 24 * 1024,
   /** Internal keys that are moved anyway (the app icon he picked). */
