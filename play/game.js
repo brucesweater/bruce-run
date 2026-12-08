@@ -13939,7 +13939,7 @@ class Daily {
     const r = () => { seed = u64(seed * 6364136223846793005n + 1442695040888963407n); return Number((seed >> 33n) % 1000000n); };
     const owned = Theme.picks.filter(c => Shop.ownsCity(c)).map(c => Theme.all[c].place);      // only his own cities (a paired city by its first half)
     const pairs = owned.contains_where(p => Theme.partner(p.rawValue) != null);
-    let kinds = Daily.Kind.allCases.filter(k => ![Daily.Kind.spellIn, Daily.Kind.cityRun, Daily.Kind.cityDay, Daily.Kind.miniPlays, Daily.Kind.catchScore].contains(k) && (k !== Daily.Kind.switches || pairs) && k.mini == null), out = [];
+    let kinds = Daily.Kind.allCases.filter(k => ![Daily.Kind.spellIn, Daily.Kind.cityRun, Daily.Kind.cityDay, Daily.Kind.miniPlays, Daily.Kind.catchScore, Daily.Kind.score, Daily.Kind.nearMisses].contains(k) && (k !== Daily.Kind.switches || pairs) && k.mini == null), out = [];
     if (!owned.isEmpty) {                                                 // one or two in cities of his (not always the one he plays in): spell BRUCE there, a run there, or metres there over the day
       let left = [...owned];
       for (let _i = 0, n = (owned.count >= 2 && r() % 2 === 0 ? 2 : 1); _i < n; _i++) {
@@ -17881,7 +17881,7 @@ extend(Game, class {
     this.offerMoveTip(p, {quiet: hint == null});
     const flowBar = this.runner.rush ? this.runner.rushT / Runner.rushTime * 20 : (this.runner.flow - floor(this.runner.flow)) * 20;      // in RUSH the bar is the time left
     this.runTime += dt;
-    const tick = Int(this.clock * 30), head = tick !== this.lastTick ? `${this.runner.score}` : this.lastHead, danger = this.runner.dangerT > 0, looks = this.runner.looks;      // the score ticks over 30 times a second, not every frame
+    const tick = Int(this.clock * 30), head = tick !== this.lastTick ? `${Int(this.runner.distance)}` : this.lastHead,      /* (web, round 22: the HUD's big number is the metres, not the score) */ danger = this.runner.dangerT > 0, looks = this.runner.looks;      // the score ticks over 30 times a second, not every frame
     const chips = Power.timed.filter(pw => this.runner.has(pw)).map(pw => new PowerChip({id: pw.rawValue, icon: pw.icon, left: Upgrades.endless(pw) ? 1 : ceil(this.runner.powerLeft[pw.rawValue] / pw.duration * 16) / 16}));
     const now = tup({orbs: this.runner.orbs, mult: this.runner.multiplier, flow: Int(flowBar), rush: this.runner.rush, hint: hint});
     this.runBestMult = max(this.runBestMult, now.mult);
@@ -18184,7 +18184,7 @@ extend(Game, class {
         }
         const m = Stunt.allCases.first_where(x => x.trick === name);
         if (m != null) { Stunt.didTrick(name); this.untaught.remove(m); if (this.tipShown === m) { this.tipUntil = min(this.tipUntil, this.clock + 0.7); } }      // he has found it
-        this.popup(T(name), pts); if (Game.logTricks) { NSLog("BR trick %@ at %dm", name, Int(this.runner.distance)); }
+        /* (web, round 22: no trick pop-ups with points - the skill system is gone at his word; the moves still count for tasks and tips) */ if (Game.logTricks) { NSLog("BR trick %@ at %dm", name, Int(this.runner.distance)); }
         break;
       }
       case 'crash': { const why = e._0; Sound.shared.play(SFX.crash); this.shake = 0.9; Haptics.fail(); this.die(why); break; }
@@ -25926,7 +25926,7 @@ class Runner {
   award(name, points, {flow: add = 0.4} = {}) { this.trick(name, points, {flow: add}); }
   trick(name, points, {flow: add} = {}) {
     const scored = points * this.multiplier * this.gain;
-    this.bonus += scored; this.flow = min(4.99, this.flow + add); this.events.append(RunnerEvent.trick(name, scored));
+    this.bonus += scored; this.events.append(RunnerEvent.trick(name, scored));      // (web, round 22: no flow from tricks, so no multiplier and no RUSH - the skill system is gone at his word)
     if (points > 0 && name !== "JACKPOT") {                                     // (a red envelope's jackpot is luck, not skill)
       this.skill += scored;
       this.chain = this.chain > 0 && this.clock - this.chainT <= Runner.chainGap ? this.chain + 1 : 1; this.chainT = this.clock; this.bestChain = max(this.bestChain, this.chain);
@@ -26333,7 +26333,7 @@ class Runner {
       if (d < 0.95) {
         o.taken = true; o.node.removeFromParentNode();
         this.orbStreak = this.clock - this.lastOrb < 0.7 ? min(7, this.orbStreak + 1) : 0; this.lastOrb = this.clock;
-        this.orbs += (this.handsome ? this.glory.gain : 1) * (this.has(Power.frenzy) ? 3 : 1); this.bonus += 5 * this.multiplier * this.gain; this.flow = min(4.99, this.flow + 0.03);
+        this.orbs += (this.handsome ? this.glory.gain : 1) * (this.has(Power.frenzy) ? 3 : 1); this.bonus += 5 * this.multiplier * this.gain;      /* (web, round 22: coins add no flow either - no RUSH) */
         this.events.append(RunnerEvent.orb(this.orbStreak));
         if (o.weave > 0) {                                                      // GAMEPLAY-10 A2: the last orb of a weave, none of it missed: THREAD
           const left = (world.weaves.get(o.weave) ?? 1) - 1;
@@ -36392,9 +36392,9 @@ State(MenuView, { pulse: () => false, dressing: () => false });
 class TickerScore$App extends View {
   constructor({ticker} = {}) { super(); this.ticker = ticker; }
   get body() {
-    const box = TickerBox$App.size(44, {digits: this.ticker.headline.count});
+    const box = TickerBox$App.size(44, {digits: this.ticker.headline.count, tail: " m"});      // (web, his word 2026-12-07: "delete the skill system, only keep metres": the big number is how far he has run)
     return Color.clear.frame({width: box.width, height: box.height}).overlay({alignment: 'leading'}, () =>      // (the word is an overlay on a box of a set size: what is laid over a view is no part of its layout)
-      new Text(this.ticker.headline).font(display(44)).foregroundStyle(Color.white).monospacedDigit().shadow({color: Color.black.opacity(0.5), radius: 0, x: 2, y: 3}).fixedSize()
+      new Text(this.ticker.headline + " m").font(display(44)).foregroundStyle(Color.white).monospacedDigit().shadow({color: Color.black.opacity(0.5), radius: 0, x: 2, y: 3}).fixedSize()
     )
     .transaction(t => { t.animation = null; });                         // the score must never cross-fade when something else on the HUD animates
   }
@@ -36403,15 +36403,11 @@ class TickerMetres$App extends View {
   constructor({ticker, fast} = {}) { super(); this.ticker = ticker; this.fast = fast; }
   get body() {
     const m = TickerBox$App.size(19, {digits: String(this.ticker.metres).count, tail: " m"}), k = TickerBox$App.size(17, {digits: String(this.ticker.kmh).count, tail: " km/h"});
-    const wm = m.width + 42, wk = this.fast ? k.width + 40 : 0;         // (the icon, the gap and the capsule's padding beside the words)
+    const wm = 0, wk = this.fast ? k.width + 40 : 0;                     // (web: the metres are the big number now; this keeps only Fast Mode's speed)
     const w = max(wm, wk);
-    const h = m.height + 4 + (this.fast ? k.height + 8 : 0);
+    const h = this.fast ? k.height + 8 : 0;
+    if (!this.fast) return Color.clear.frame({width: 0, height: 0});
     return Color.clear.frame({width: w, height: h}).overlay({alignment: 'topLeading'}, () => new VStack({alignment: 'leading', spacing: 4}, () => [
-      new HStack({spacing: 5}, () => [                                  // how far he has run
-        new Image({systemName: "figure.run"}).font(Font.system({size: 13, weight: 'black'})),
-        new Text(`${this.ticker.metres} m`).font(display(19)).monospacedDigit(),
-      ])
-      .foregroundStyle(Color.white).padding('horizontal', 10).padding('vertical', 2).background(Color.black.opacity(0.45), {in: new Capsule()}),
       this.fast ?                                                       // Fast Mode: the speedometer
         new HStack({spacing: 4}, () => [new Image({systemName: "bolt.fill"}).font(Font.system({size: 12, weight: 'black'})), new Text(`${this.ticker.kmh} km/h`).font(display(17)).monospacedDigit()])
           .foregroundStyle(ink).padding('horizontal', 10).padding('vertical', 2).background(new LinearGradient({colors: [hex(0xfff06a), hex(0xff8a1a)], startPoint: 'top', endPoint: 'bottom'}), {in: new Capsule()})
@@ -36458,14 +36454,14 @@ class HUDView extends View {
             ])
             .padding('horizontal', 9).padding('vertical', 3).background(Color.black.opacity(0.45), {in: new Capsule()})
             .animation(Animation.spring({response: 0.3, dampingFraction: 0.5}), {value: state.looks}),
-            new HStack({spacing: 8}, () => [
+            null && new HStack({spacing: 8}, () => [      // (web, round 22: no multiplier or flow bar - the skill system is gone at his word)
               new Text(`×${state.mult}`).font(display(20)).foregroundStyle(state.rush ? Color.black : Color.white)
                 .padding('horizontal', 10).padding('vertical', 2)
                 .background(state.rush ? new AnyShapeStyle(gold) : new AnyShapeStyle(Color.black.opacity(0.45)), {in: new Capsule()}),
               new Capsule().fill(Color.white.opacity(0.22)).frame({width: 92, height: 9})
                 .overlay({alignment: 'leading'}, () => new Capsule().fill(new LinearGradient({colors: [gold, accent], startPoint: 'leading', endPoint: 'trailing'})).frame({width: max(9, 92 * state.flow), height: 9})),
             ]),
-            state.chain >= 2 ?                                          // GAMEPLAY-10 A4: tricks one after another; it cashes in 2.5 s after the last
+            false ?                                                     // (web, round 22: no CHAIN - the skill system is gone) GAMEPLAY-10 A4: tricks one after another; it cashes in 2.5 s after the last
               new Text(`${T("CHAIN")} x${state.chain}`).font(display(17)).foregroundStyle(ink)
                 .padding('horizontal', 10).padding('vertical', 2).background(new LinearGradient({colors: [gold, accent], startPoint: 'leading', endPoint: 'trailing'}), {in: new Capsule()})
                 .transition(AnyTransition.scale({scale: 0.5, anchor: 'leading'}).combined({with: AnyTransition.opacity}))
@@ -36533,8 +36529,7 @@ class HUDView extends View {
           const m = state.moveTip;
           return m != null ? new StuntTipView({move: m, keys: $webInput.keys}).padding('top', state.hint == null ? 30 : 10).transition(AnyTransition.scale({scale: 0.7}).combined({with: AnyTransition.opacity})).allowsHitTesting(false) : null;
         })(),
-        new Spacer(),
-        new VStack({spacing: 4}, () => [
+        new VStack({spacing: 4}, () => [      // (web, his word 2026-12-07: "whenever there is text move them up, otherwise it blocks Bruce": under the top of the HUD now, not over him)
           new ForEach(state.popups, p =>
             new HStack({spacing: 8}, () => [
               new Text(p.text).font(display(24)).foregroundStyle(p.points > 0 ? Color.white : p.points < 0 ? gold : new Color({red: 1, green: 0.4, blue: 0.4})),
@@ -36544,7 +36539,8 @@ class HUDView extends View {
             .transition(AnyTransition.asymmetric({insertion: AnyTransition.scale({scale: 0.4}).combined({with: AnyTransition.opacity}), removal: AnyTransition.move({edge: 'top'}).combined({with: AnyTransition.opacity})}))
           ),
         ])
-        .frame({height: 110, alignment: 'bottom'}).padding('bottom', SwiftUIKit.laptop ? 14 : 28).allowsHitTesting(false),      // (web, Bruce 2026-12-06: lower, clear of him; the Swift has 150, which put the lines on his legs, most of all on a laptop)
+        .frame({height: 110, alignment: 'top'}).padding('top', 8).allowsHitTesting(false),
+        new Spacer(),
       ]),
     ])
     .animation(Animation.spring({response: 0.28, dampingFraction: 0.7}), {value: state.popups})
@@ -36589,7 +36585,7 @@ class GameOverView extends View {
       new Text(state.mood + "  " + T(state.moodLine)).font(Font.system({size: 16, weight: 'heavy', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.9))
         .padding('horizontal', 16).padding('vertical', 8).background(Color.black.opacity(0.5), {in: new Capsule()}),
       new Text(state.resultText).font(display(84)).lineLimit(1).minimumScaleFactor(0.5).padding('horizontal', 20).foregroundStyle(new LinearGradient({colors: [gold, accent], startPoint: 'top', endPoint: 'bottom'})),
-      new VStack({spacing: 2}, () => [                                 // GAMEPLAY-10 A5: the skill of the run, and how it was made
+      null && new VStack({spacing: 2}, () => [                         // (web, round 22: no SKILL box - only the metres) GAMEPLAY-10 A5: the skill of the run, and how it was made
         new Text(`${T("SKILL")} ${formatted(state.skill)}` + (state.newBestSkill ? "  ·  " + T("BEST!") : "")).font(display(26)).foregroundStyle(state.newBestSkill ? gold : Color.white),
         new Text(state.skillLine).font(Font.system({size: 13, weight: 'heavy', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.8)).lineLimit(1).minimumScaleFactor(0.7),
       ])
