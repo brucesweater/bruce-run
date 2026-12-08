@@ -2398,6 +2398,8 @@ class CGAffineTransform {
 // MARK: Colours
 
 /** UIColor and CGColor are one class here (c.cgColor is the colour itself). Fields r g b a are 0...1 sRGB; c.css for Canvas. */
+const $cgCssCache = new Map();
+function $cgCssKey(r, g, b, a) { const c = x => Math.round(Math.min(1, Math.max(0, x)) * 255); return ((c(r) << 16) | (c(g) << 8) | c(b)) * 10001 + Math.round(Math.min(1, Math.max(0, a)) * 10000); }
 class UIColor {
   constructor(o, extra) {
     this.r = 0; this.g = 0; this.b = 0; this.a = 1; this.$css = null;
@@ -2420,7 +2422,7 @@ class UIColor {
   static rgba(r, g, b, a = 1) { return new UIColor(r, { g, b, a }); }
   static hsba(h, s, v, a = 1) { const c = $hsb2rgb(h, s, v); return new UIColor(c[0], { g: c[1], b: c[2], a }); }
   get css() {
-    if (this.$css == null) { const c = x => Math.round(Math.min(1, Math.max(0, x)) * 255); this.$css = `rgba(${c(this.r)},${c(this.g)},${c(this.b)},${+Math.min(1, Math.max(0, this.a)).toFixed(4)})`; }
+    if (this.$css == null) { const k = $cgCssKey(this.r, this.g, this.b, this.a); let s = $cgCssCache.get(k); if (s === undefined) { const c = x => Math.round(Math.min(1, Math.max(0, x)) * 255); s = `rgba(${c(this.r)},${c(this.g)},${c(this.b)},${+Math.min(1, Math.max(0, this.a)).toFixed(4)})`; if ($cgCssCache.size > 8192) $cgCssCache.clear(); $cgCssCache.set(k, s); } this.$css = s; }      // (round 22: one string per colour, kept)
     return this.$css;
   }
   get cgColor() { return this; }
@@ -10274,9 +10276,22 @@ function $swHsb(h, s, v) {
   h = ((h % 1) + 1) % 1 * 6; const i = Math.floor(h), f = h - i, p = v * (1 - s), q = v * (1 - s * f), t = v * (1 - s * (1 - f));
   return [[v, t, p], [q, v, p], [p, v, t], [p, q, v], [t, p, v], [v, p, q]][i % 6];
 }
-function $swRgba(r, g, b, a) {
+/** (round 22) One string per colour, kept: the views make new Color objects every frame (Color.black.opacity(0.45)...), and
+ *  building their CSS each time was about a sixth of everything a run allocated (garbage collection pauses on a Chromebook). */
+const $swCssCache = new Map();
+function $swRgbaKey(r, g, b, a) {
   const c = x => Math.round(Math.min(1, Math.max(0, x)) * 255);
-  return a >= 1 ? `rgb(${c(r)},${c(g)},${c(b)})` : `rgba(${c(r)},${c(g)},${c(b)},${+Math.max(0, a).toFixed(4)})`;
+  return ((c(r) << 16) | (c(g) << 8) | c(b)) * 10001 + Math.round(Math.min(1, Math.max(0, a)) * 10000);
+}
+function $swRgba(r, g, b, a) {
+  const k = $swRgbaKey(r, g, b, a); let s = $swCssCache.get(k);
+  if (s === undefined) {
+    const c = x => Math.round(Math.min(1, Math.max(0, x)) * 255);
+    s = a >= 1 ? `rgb(${c(r)},${c(g)},${c(b)})` : `rgba(${c(r)},${c(g)},${c(b)},${+Math.max(0, a).toFixed(4)})`;
+    if ($swCssCache.size > 8192) $swCssCache.clear();
+    $swCssCache.set(k, s);
+  }
+  return s;
 }
 Color.$named = {};
 {
