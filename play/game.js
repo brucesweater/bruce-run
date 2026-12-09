@@ -4002,7 +4002,7 @@ class SCNNode {
   get opacity() { return this.$op; }
   set opacity(v) { if (v === this.$op) return; if (this.$bat) $scnBatchTouch(this); this.$op = v; if (this.$obj !== null) $scnOpacityDown(this, this.$parent && this.$parent.$obj ? this.$parent.$eop : 1); }
   get isHidden() { return this.$hidden; }
-  set isHidden(v) { v = !!v; if (this.$bat && v !== this.$hidden) $scnBatchTouch(this); this.$hidden = v; if (this.$obj !== null) this.$obj.visible = !v; }
+  set isHidden(v) { v = !!v; if (this.$bat && v !== this.$hidden) $scnBatchTouch(this); this.$hidden = v; if (this.$obj !== null) { this.$obj.visible = !v; if (!v && this.$zone === true) $scnOpenZone(this); } }
   get castsShadow() { return this.$cast; }
   set castsShadow(v) { if (this.$bat && !!v !== this.$cast) $scnBatchTouch(this); this.$cast = !!v; if (this.$mesh) this.$mesh.castShadow = this.$cast; }
   get renderingOrder() { return this.$order; }
@@ -4021,7 +4021,7 @@ class SCNNode {
     if (g === this.$geo) return;
     if (this.$obj !== null) $scnDropMesh(this);
     this.$geo = g ?? null;
-    if (this.$obj !== null && this.$geo) $scnBuildMesh(this);
+    if (this.$obj !== null && this.$geo) { if (this.$zone === true) this.$late = true; else $scnBuildMesh(this); }
   }
   get light() { return this.$light; }
   set light(l) {
@@ -4042,7 +4042,7 @@ class SCNNode {
   set skinner(s) {
     this.$skinner = s ?? null;
     if (s) s.$node = this;
-    if (this.$obj !== null && this.$geo) { $scnDropMesh(this); $scnBuildMesh(this); }
+    if (this.$obj !== null && this.$geo) { if (this.$zone === true) this.$late = true; else { $scnDropMesh(this); $scnBuildMesh(this); } }
   }
   get morpher() { return this.$morpher; }
   set morpher(m) { this.$morpher = m ?? null; }
@@ -4070,7 +4070,7 @@ class SCNNode {
     c.$parent = this;
     if (this.$obj !== null) {
       if (c.$obj !== null) { this.$obj.add(c.$obj); c.$prepAt = 0; if (c.$eop !== this.$eop * c.$op) $scnOpacityDown(c, this.$eop); }
-      else $scnRealize(c, this.$obj, this.$eop);
+      else $scnRealize(c, this.$obj, this.$eop, this.$zone === true);
     } else if (c.$obj !== null && !keep) $scnUnrealize(c);
   }
   replaceChildNode(old, o) {
@@ -4173,18 +4173,32 @@ class SCNNode {
 
 // MARK: realization (THREE objects)
 
-function $scnRealize(n, parentObj, parentOp) {
+// (Round 27) A node marked `$lazy` that is hidden opens a "zone": the meshes (and so the materials and pictures) of everything under it
+// are not built until it is shown ($scnOpenZone, from the isHidden setter). For what is made at launch and may never be seen: the
+// 22 outfits hung on him hidden (Game.buildOutfits), of which he wears one. `$zone`: inside a closed zone; `$late`: its mesh is owed.
+function $scnRealize(n, parentObj, parentOp, zone = false) {
   $scnInit();
   const o = new THREE.Object3D();
   o.matrixAutoUpdate = false; o.$node = n;
   n.$obj = o; n.$eop = parentOp * n.$op;
   $scnLocal(n, o.matrix); o.visible = !n.$hidden;
   if (parentObj) parentObj.add(o);
-  if (n.$geo) $scnBuildMesh(n);
+  if (zone || (n.$hidden && n.$lazy === true)) { zone = true; n.$zone = true; if (n.$geo) n.$late = true; }
+  else if (n.$geo) $scnBuildMesh(n);
   if (n.$light) $scnBuildLight(n);
   if (n.$cons && n.$cons.length) $SCN.constrained.add(n);
   if (n.$acts) $SCN.acting.add(n);
-  const k = n.$kids; if (k) for (let i = 0; i < k.length; i++) $scnRealize(k[i], o, n.$eop);
+  const k = n.$kids; if (k) for (let i = 0; i < k.length; i++) $scnRealize(k[i], o, n.$eop, zone);
+}
+/** A node of a closed zone was shown: if no zone above it is still closed, it and what is under it (down to the next closed zone) are built. */
+function $scnOpenZone(n) {
+  for (let p = n.$parent; p; p = p.$parent) { if (p.$zone !== true) break; if (p.$hidden && p.$lazy === true) return; }
+  const open = x => {
+    x.$zone = false;
+    if (x.$late === true) { x.$late = false; if (x.$geo && !x.$mesh && x.$obj !== null) $scnBuildMesh(x); }
+    const k = x.$kids; if (k) for (let i = 0; i < k.length; i++) { const c = k[i]; if (c.$zone === true && !(c.$hidden && c.$lazy === true)) open(c); }
+  };
+  open(n);
 }
 function $scnUnrealize(n) {
   if (n.$bats) { for (const b of n.$bats.slice()) $scnUnbatch(b, 'gone'); }
@@ -6260,7 +6274,7 @@ const $SCNQuality = {
   },
   /** Every drawn continuous frame not at rest: gap since the last drawn frame, work = ms the loop spent on it. */
   frame(view, gap, work) {
-    if (this.fixed || !this.started) return;
+    if (this.fixed || !this.started || globalThis.$bootHold) return;
     const now = performance.now();
     const fps = Math.max(1, Math.min($SCNPerf.fpsCap, view.preferredFramesPerSecond || 60));
     if (fps < 25 || gap > 250 || now < this.quietUntil || (typeof document !== 'undefined' && document.hidden)) return;
@@ -6344,7 +6358,7 @@ const $SCNLoop = {
   tick(now) {
     const L = $SCNLoop;
     const hidden = typeof document !== 'undefined' && document.hidden;      // (a hidden tab draws nothing, even where the browser still runs frames)
-    if (!hidden) { for (const v of L.views) { try { v.$tick(now); } catch (e) { $scnLogOnce(e); } } $SCNTexQueue.step(); }
+    if (!hidden && globalThis.$bootHold !== 2) { for (const v of L.views) { try { v.$tick(now); } catch (e) { $scnLogOnce(e); } } $SCNTexQueue.step(); }      // ($bootHold 2: warm and waiting under the start screen, nothing drawn)
     if (now - L.sweepAt > 5000) {   // prepared nodes never added to a scene are let go after 30 s
       L.sweepAt = now;
       for (const n of $SCNPrepared) { if (n.$obj === null || n.$parent || n.$prepAt === 0) { $SCNPrepared.delete(n); continue; } if (now - n.$prepAt > 30000) { $scnUnrealize(n); $SCNPrepared.delete(n); } }
@@ -11651,6 +11665,16 @@ class Dice {
 statics(Dice, { state: () => null, course: () => null, inCourse: () => false, artState: () => null });
 
 class Art {
+  /// (web, round 27) A picture drawn the first time something asks for its pixels or its size, not when it is named. Only for pictures kept
+  /// for good (the `statics` ones: they cannot depend on the moment). Game.buildOutfits names the pictures of all 22 outfits at launch
+  /// (about 1.2 s of drawing at Chromebook speed); now only what he wears is drawn. Drawn from the looks stream (Dice.art), never the course's.
+  static later(w, h, opts, draw) {
+    const img = new UIImage({scale: 1});
+    const keep = v => Object.defineProperty(img, 'cgImage', {value: v, writable: true, configurable: true, enumerable: true});
+    Object.defineProperty(img, 'cgImage', {configurable: true, enumerable: true, set: keep,
+      get() { const cg = Dice.art(() => Art.image(w, h, opts, draw)).cgImage; keep(cg); if (DEBUG) { Art.$drawnLater = (Art.$drawnLater ?? 0) + 1; (Art.$laterWho ??= []).push(new Error().stack.split("\n").slice(2, 9).map(x => x.trim().split(" ")[1]).join(" < ")); } return cg; }});
+    return img;
+  }
   static image(w, h, opts, draw) {
     [opts, draw] = tail(opts, draw); const {opaque = true} = opts;
     const f = new UIGraphicsImageRendererFormat(); f.scale = 1; f.opaque = opaque;
@@ -16373,7 +16397,7 @@ extend(Game, class {
       this.updateStart = CFAbsoluteTimeGetCurrent();
     }
     this.frameReal = this.lastTime === 0 ? 1.0 / 60 : time - this.lastTime;
-    const raw = this.lastTime === 0 ? 1 / 60 : min(1 / 20, time - this.lastTime); this.lastTime = time; this.frameDt = raw;
+    const raw = globalThis.$bootHold ? 1e-4 : this.lastTime === 0 ? 1 / 60 : min(1 / 20, time - this.lastTime); this.lastTime = time; this.frameDt = raw;      // (web, $bootHold: under the start screen the game stands at its first moment until Play, src/web/90-boot.js)
     {                                                                      // at rest? (thirty frames a second then: fitToHeat)
       const rest = (this.phase === Phase.menu && this.idleT > 4 && this.phaseT > 6 && !this.dancing && this.menuAct == null && this.pokeMove == null && this.bubbleUntil === 0 && abs(this.spinVel) < 0.02 && !this.talking && !this.closeUp)
         || (this.phase === Phase.over && this.phaseT > 2) || (this.paused && this.phase === Phase.playing);
@@ -16903,18 +16927,18 @@ extend(Game, class {
     const head = this.hero.anim.rig.head, hu = max(0.001, simd_length(head.simdConvertVector(V3(0, 1, 0), {to: null})));
     const spine = this.hero.anim.rig.spine, su = max(0.001, simd_length(spine.simdConvertVector(V3(0, 1, 0), {to: null})));
     const onHead = (o, {at: y} = {}) => {                                // y: a height on him, at rest (the top of his head, his eyes)
-      const n = new SCNNode(); n.simdScale = V3.repeating(1 / hu); n.simdPosition = head.simdConvertPosition(V3(0, y, 0), {from: null}); n.isHidden = true;
+      const n = new SCNNode(); n.simdScale = V3.repeating(1 / hu); n.simdPosition = head.simdConvertPosition(V3(0, y, 0), {from: null}); n.isHidden = true; n.$lazy = true;      // (web: $lazy - built when first shown, 40-scenekit-nodes.js)
       head.addChildNode(n); this.outfitHead.set(o, n); return n;
     };
     const onBack = (o) => {
-      const n = new SCNNode(); n.simdScale = V3.repeating(1 / su); n.simdPosition = V3(0, 0.30, -0.15).div(su); n.isHidden = true;
+      const n = new SCNNode(); n.simdScale = V3.repeating(1 / su); n.simdPosition = V3(0, 0.30, -0.15).div(su); n.isHidden = true; n.$lazy = true;
       spine.addChildNode(n); if (!this.outfitBack.has(o)) this.outfitBack.set(o, []); this.outfitBack.get(o).append(n); return n;
     };
     /// A cape of real cloth (Cloth.swift): its top pinned along his shoulders every frame (updateGear), the rest free to fly.
-    const cloak = (o, c) => { c.node.isHidden = true; this.hero.root.addChildNode(c.node); this.capes.set(o, c); };
+    const cloak = (o, c) => { c.node.isHidden = true; c.node.$lazy = true; this.hero.root.addChildNode(c.node); this.capes.set(o, c); };
     /// A streamer of cloth hung from points on a piece of his gear (`along`, in its space): a headband's tails, a mane.
     const streamer = (o, c, {from: anchor, along} = {}) => {
-      c.node.isHidden = true; this.hero.root.addChildNode(c.node);
+      c.node.isHidden = true; c.node.$lazy = true; this.hero.root.addChildNode(c.node);
       if (!this.streamers.has(o)) this.streamers.set(o, []); this.streamers.get(o).append(tup({cloth: c, anchor: anchor, along: along}));
     };
     /// A bar of light from a to b.
@@ -16923,7 +16947,7 @@ extend(Game, class {
       const n = new SCNNode({geometry: c}); n.simdPosition = a.add(b).div(2); n.simdOrientation = simd_quatf({from: V3(0, 1, 0), to: d.div(max(l, 1e-4))}); n.castsShadow = false; parent.addChildNode(n);
     };
     const onBody = (o) => {
-      const n = new SCNNode(); n.simdPosition = V3(0, 1.05, 0); n.isHidden = true; this.heroHolder.addChildNode(n);
+      const n = new SCNNode(); n.simdPosition = V3(0, 1.05, 0); n.isHidden = true; n.$lazy = true; this.heroHolder.addChildNode(n);
       if (!this.outfitBack.has(o)) this.outfitBack.set(o, []); this.outfitBack.get(o).append(n); return n;
     };
     const trail = (o, img, hex, {alpha = 0.9, size, life, rate, speed = 0.3, spread = 180,
@@ -16946,7 +16970,7 @@ extend(Game, class {
     // leaps, the Demon's horns and tail, the King's imperial crown, ermine-edged mantle, chain and sceptre
     {
       const onBone = (o, bone) => {                                      // its own space is his space standing
-        const n = new SCNNode(); bone.addChildNode(n); n.simdWorldTransform = this.hero.root.simdWorldTransform; n.isHidden = true;
+        const n = new SCNNode(); bone.addChildNode(n); n.simdWorldTransform = this.hero.root.simdWorldTransform; n.isHidden = true; n.$lazy = true;
         if (!this.outfitBack.has(o)) this.outfitBack.set(o, []); this.outfitBack.get(o).append(n); return n;
       };
       const emit = (o, ps, rate, on, p) => {
@@ -17472,7 +17496,7 @@ extend(Game, class {
 
     // STICK FIGURE - nothing of him but black lines along his bones, and his own face in the ring of the head
     {
-      const stick = new SCNNode(); stick.isHidden = true; this.hero.root.addChildNode(stick);
+      const stick = new SCNNode(); stick.isHidden = true; stick.$lazy = true; this.hero.root.addChildNode(stick);
       if (!this.outfitBack.has(Outfit.stick)) this.outfitBack.set(Outfit.stick, []); this.outfitBack.get(Outfit.stick).append(stick);
       const ink = Art.material(UIColor.hex(0x111111), {lighting: 'constant'});
       const rig = this.hero.anim.rig, ru = max(0.001, simd_length(this.hero.root.simdConvertVector(V3(0, 1, 0), {to: null})));
@@ -17535,7 +17559,7 @@ extend(Game, class {
         g.setStrokeColor(UIColor.hex(Art.CM.ink).cgColor); g.setLineWidth(10); g.strokeEllipse({in: CGRect(6, 6, w - 12, h - 12)});
         Art.letter(g, "B", {size: 96, at: CGPoint(w / 2 + 3, h / 2 + 4), fill: Art.CM.red, tilt: -0.08});
       });
-      const chest = new SCNNode(); chest.simdScale = V3.repeating(1 / su); chest.simdPosition = V3(0, 0.27, 0.135).div(su); chest.isHidden = true; spine.addChildNode(chest);
+      const chest = new SCNNode(); chest.simdScale = V3.repeating(1 / su); chest.simdPosition = V3(0, 0.27, 0.135).div(su); chest.isHidden = true; chest.$lazy = true; spine.addChildNode(chest);
       if (!this.outfitBack.has(Outfit.comicHero)) this.outfitBack.set(Outfit.comicHero, []); this.outfitBack.get(Outfit.comicHero).append(chest);
       const bm = Art.material(badgeImg, {lighting: 'constant'}); bm.shaderModifiers = new Map([['surface', "if (_surface.diffuse.a < 0.3) { discard_fragment(); }"]]);
       add(new SCNPlane({width: 0.15, height: 0.15}), bm, {to: chest, at: V3(0, 0, 0)});
@@ -17556,7 +17580,7 @@ extend(Game, class {
         if (around !== 1) { x.diffuse.wrapS = 'repeat'; x.diffuse.wrapT = 'repeat'; x.diffuse.contentsTransform = SCNMatrix4MakeScale(around, 1, 1); }
         return x;
       };
-      const piece = ({on: joint} = {}) => { const n = new SCNNode(); n.isHidden = true; joint.addChildNode(n); if (!this.outfitBack.has(Outfit.ceo)) this.outfitBack.set(Outfit.ceo, []); this.outfitBack.get(Outfit.ceo).append(n); return n; };
+      const piece = ({on: joint} = {}) => { const n = new SCNNode(); n.isHidden = true; n.$lazy = true; joint.addChildNode(n); if (!this.outfitBack.has(Outfit.ceo)) this.outfitBack.set(Outfit.ceo, []); this.outfitBack.get(Outfit.ceo).append(n); return n; };
       const wool = (around) => cloth(Suit.stripe, {around: around});      // the jacket's cloth round a leg or an arm: as many chalk stripes as its girth takes
       const white = cloth(UIColor.hex(Suit.shirt), {rough: 0.8}), pin = metal(Suit.gold), horn = cloth(UIColor.hex(0x05070d), {rough: 0.45});
       const tube = (top, bottom, height) => { const c = new SCNCone({topRadius: top, bottomRadius: bottom, height: height}); c.radialSegmentCount = 20; return c; };
@@ -23409,7 +23433,7 @@ statics(Shop, { outfitsChecked: () => false });
 
 statics(Art, {
   /// A feather, white, for the Angel's trail.
-  feather: () => Art.image(64, 128, {opaque: false}, (g, w, h) => {
+  feather: () => Art.later(64, 128, {opaque: false}, (g, w, h) => {
     g.setFillColor(UIColor.white.cgColor);
     g.move({to: CGPoint(w / 2, 4)}); g.addQuadCurve({to: CGPoint(w / 2, h - 10), control: CGPoint(w * 1.05, h * 0.45)});
     g.addQuadCurve({to: CGPoint(w / 2, 4), control: CGPoint(-w * 0.05, h * 0.45)}); g.fillPath();
@@ -23417,7 +23441,7 @@ statics(Art, {
     g.move({to: CGPoint(w / 2, 10)}); g.addLine({to: CGPoint(w / 2, h)}); g.strokePath();
   }),
   /// A four-pointed star, for sparkles.
-  star: () => Art.image(64, 64, {opaque: false}, (g, w, h) => {
+  star: () => Art.later(64, 64, {opaque: false}, (g, w, h) => {
     const c = CGPoint(w / 2, h / 2);
     g.setFillColor(UIColor.white.cgColor);
     g.move({to: CGPoint(c.x, 0)});
@@ -23425,7 +23449,7 @@ statics(Art, {
     g.closePath(); g.fillPath();
   }),
   /// A snowflake.
-  snowflake: () => Art.image(64, 64, {opaque: false}, (g, w, h) => {
+  snowflake: () => Art.later(64, 64, {opaque: false}, (g, w, h) => {
     g.setStrokeColor(UIColor.white.cgColor); g.setLineWidth(4); g.setLineCap('round');
     const c = CGPoint(w / 2, h / 2);
     for (let k = 0; k < 6; k++) {
@@ -23439,12 +23463,12 @@ statics(Art, {
     g.strokePath();
   }),
   /// A square pixel with a bright edge, for the Cyber trail.
-  pixel: () => Art.image(32, 32, {opaque: false}, (g, w, h) => {
+  pixel: () => Art.later(32, 32, {opaque: false}, (g, w, h) => {
     g.setFillColor(UIColor.gray(1, 0.55).cgColor); g.fill(CGRect(4, 4, w - 8, h - 8));
     g.setStrokeColor(UIColor.white.cgColor); g.setLineWidth(3); g.stroke(CGRect(4, 4, w - 8, h - 8));
   }),
   /// The King's cape: red velvet with a band of gold at the edges and his B embroidered on it.
-  cape: () => Art.image(256, 384, (g, w, h) => {
+  cape: () => Art.later(256, 384, (g, w, h) => {
     g.setFillColor(UIColor.hex(0x9a0a1a).cgColor); g.fill(CGRect(0, 0, w, h));
     for (let k = 0; k < 12; k++) { g.setFillColor(UIColor.gray(0, 0.06 + 0.04 * (k % 2)).cgColor); g.fill(CGRect(k * w / 12, 0, w / 24, h)); }      // the folds
     g.setFillColor(UIColor.hex(0xffc61a).cgColor);
@@ -23453,7 +23477,7 @@ statics(Art, {
     "B".draw({in: CGRect(0, h * 0.3, w, h * 0.4), withAttributes: new Map([['font', UIFont.systemFont({ofSize: 130, weight: 'black'})], ['foregroundColor', UIColor.hex(0xffc61a)], ['paragraphStyle', p]])});
   }),
   /// The King's medallion.
-  medallion: () => Art.image(128, 128, {opaque: false}, (g, w, h) => {
+  medallion: () => Art.later(128, 128, {opaque: false}, (g, w, h) => {
     const r = CGRect(0, 0, w, h);
     g.setFillColor(UIColor.hex(0xffc61a).cgColor); g.fillEllipse({in: r});
     g.setStrokeColor(UIColor.hex(0xfff3b0).cgColor); g.setLineWidth(8); g.strokeEllipse({in: r.insetBy({dx: 8, dy: 8})});
@@ -23461,7 +23485,7 @@ statics(Art, {
     "B".draw({in: CGRect(0, 14, w, h - 14), withAttributes: new Map([['font', UIFont.systemFont({ofSize: 84, weight: 'black'})], ['foregroundColor', UIColor.hex(0x9a6a00)], ['paragraphStyle', p]])});
   }),
   /// A spiral galaxy seen from above: a blazing core and two arms of stars sweeping out, blue to pink.
-  spiralGalaxy: () => Art.image(256, 256, {opaque: false}, (g, w, h) => {
+  spiralGalaxy: () => Art.later(256, 256, {opaque: false}, (g, w, h) => {
     const c = CGPoint(w / 2, h / 2), cs = CGColorSpaceCreateDeviceRGB();
     const core = new CGGradient({colorsSpace: cs, colors: [UIColor.white.cgColor, UIColor.hex(0xc9a8ff, 0.8).cgColor, UIColor.hex(0x5a2aff, 0).cgColor], locations: [0, 0.25, 1]});
     if (core != null) {
@@ -23481,7 +23505,7 @@ statics(Art, {
     for (let i = 0; i < 80; i++) { const s = 1 + r() * 2; g.setFillColor(UIColor.gray(1, 0.4 + r() * 0.6).cgColor); g.fillEllipse({in: CGRect(r() * w, r() * h, s, s)}); }
   }),
   /// The Galaxy cloak: night sky with nebulae drifting in it, stars, a constellation, and a glowing violet hem.
-  starCape: () => Art.image(256, 384, (g, w, h) => {
+  starCape: () => Art.later(256, 384, (g, w, h) => {
     const cs = CGColorSpaceCreateDeviceRGB();
     const bg = new CGGradient({colorsSpace: cs, colors: [UIColor.hex(0x06061a).cgColor, UIColor.hex(0x1a0a3a).cgColor, UIColor.hex(0x2a0a4a).cgColor], locations: [0, 0.6, 1]});
     if (bg != null) {
@@ -23503,7 +23527,7 @@ statics(Art, {
     g.setStrokeColor(UIColor.hex(0xc77dff).cgColor); g.setLineWidth(10); g.stroke(CGRect(0, 0, w, h).insetBy({dx: 5, dy: 5}));
   }),
   /// Mother-of-pearl in rainbow bands, for the Unicorn's horn.
-  pearl: () => Art.image(32, 256, (g, w, h) => {
+  pearl: () => Art.later(32, 256, (g, w, h) => {
     const cs = CGColorSpaceCreateDeviceRGB();
     const cols = [0xff9ad5, 0xffe59a, 0xa8f7ff, 0xc9a8ff, 0xff9ad5].map(v => UIColor.hex(v).cgColor);
     const grad = new CGGradient({colorsSpace: cs, colors: cols, locations: [0, 0.25, 0.5, 0.75, 1]});
@@ -23515,7 +23539,7 @@ statics(Art, {
 
 statics(Art, {
   /// The Earth for Galaxy: blue oceans, green and tan continents, white ice at the poles, and cloud over it.
-  earth: () => Art.image(512, 256, (g, w, h) => {
+  earth: () => Art.later(512, 256, (g, w, h) => {
     for (let y = 0; y < Int(h); y++) { for (let x = 0; x < Int(w); x += 2) {
       const fx = x, fy = y, lat = abs(fy / h - 0.5) * 2;
       const n = Art.vnoise(fx / 70, fy / 50, 3) * 0.7 + Art.vnoise(fx / 22, fy / 18, 4) * 0.3;
@@ -23529,7 +23553,7 @@ statics(Art, {
     } }
   }),
   /// The Moon: grey, its dark seas, craters.
-  moonSurface: () => Art.image(256, 128, (g, w, h) => {
+  moonSurface: () => Art.later(256, 128, (g, w, h) => {
     g.setFillColor(UIColor.hex(0xb8b8b4).cgColor); g.fill(CGRect(0, 0, w, h));
     for (let y = 0; y < Int(h); y++) { for (let x = 0; x < Int(w); x++) { if (!(Art.vnoise(x / 30, y / 22, 21) > 0.6)) continue; g.setFillColor(UIColor.gray(0.45, 0.5).cgColor); g.fill(CGRect(x, y, 1, 1)); } }
     const d = new Art.PaintDice(1969);
@@ -23538,16 +23562,16 @@ statics(Art, {
       g.setStrokeColor(UIColor.gray(0.92, 0.6).cgColor); g.setLineWidth(1); g.strokeEllipse({in: CGRect(p.x - r, p.y - r, 2 * r, 2 * r)}); }
   }),
   /// Straw for the Starry Painter's hat: yellow strokes, woven.
-  straw: () => Art.image(128, 128, (g, w, h) => {
+  straw: () => Art.later(128, 128, (g, w, h) => {
     g.setFillColor(UIColor.hex(0xd8a83a).cgColor); g.fill(CGRect(0, 0, w, h));
     Art.flow(g, w, h, {count: 260, seed: 1888, len: [10, 18], wid: [3, 5], ridge: 0.3, dir: (x, y) => (Int(y / 16) % 2 === 0 ? 0.2 : -0.2)}, (_x, _y, d) => UIColor.hex(d.value.pick([0xf2c84a, 0xe0b040, 0xc8902a, 0xf8dc7a])));
   }),
   /// One dab of paint, for the Starry Painter's trail.
-  paintDab: () => Art.image(64, 64, {opaque: false}, (g, w, h) => {
+  paintDab: () => Art.later(64, 64, {opaque: false}, (g, w, h) => {
     Art.stroke(g, CGPoint(10, 40), CGPoint(54, 24), CGPoint(32, 22), 16, UIColor.white, {ridge: 0.25});
   }),
   /// A star as he painted them: a yellow heart in rings of light.
-  paintedStar: () => Art.image(128, 128, {opaque: false}, (g, w, h) => {
+  paintedStar: () => Art.later(128, 128, {opaque: false}, (g, w, h) => {
     const d = new Art.PaintDice(7);
     for (let ring = 4; ring >= 1; ring--) { for (let i = 0; i < 10 * ring; i++) {
       const a = d.r(0, 2 * PI), r = ring * 13 + d.r(-3, 3);
@@ -23556,7 +23580,7 @@ statics(Art, {
     g.setFillColor(UIColor.hex(0xf8d14c).cgColor); g.fillEllipse({in: CGRect(52, 52, 24, 24)});
   }),
   /// The Dragon's scales: red, overlapping, edged in gold.
-  dragonScales: () => Art.image(128, 128, (g, w, h) => {
+  dragonScales: () => Art.later(128, 128, (g, w, h) => {
     g.setFillColor(UIColor.hex(0x9a0e10).cgColor); g.fill(CGRect(0, 0, w, h));
     for (let r = 0; r < 8; r++) { for (let c = 0; c < 9; c++) {
       const x = c * 16 - (r % 2 === 0 ? 0 : 8), y = r * 16;
@@ -23570,17 +23594,17 @@ statics(Art, {
 
 statics(Art, {
   /// A squiggle of ink, for the Sketch's trail.
-  scribble: () => Art.image(64, 64, {opaque: false}, (g, w, h) => {
+  scribble: () => Art.later(64, 64, {opaque: false}, (g, w, h) => {
     Art.inkLine(g, [...Array(10).keys()].map(k => CGPoint(8 + k * 5, 32 + (k % 2 === 0 ? -14 : 14))), {width: 3.5, seed: 3});
   }),
   /// A ring of scribbled loops, for the Sketch's halo.
-  scribbleRing: () => Art.image(256, 256, {opaque: false}, (g, w, h) => {
+  scribbleRing: () => Art.later(256, 256, {opaque: false}, (g, w, h) => {
     const pts = [];
     for (let k = 0; k < 90; k++) { const a = k / 90 * 2 * PI * 3, r = 96 + 12 * sin(k * 1.7); pts.append(CGPoint(128 + cos(a) * r, 128 + sin(a) * r)); }
     Art.inkLine(g, pts, {width: 5, seed: 8});
   }),
   /// A sheet of sketch paper for the Sketch's cape: his B drawn big, hatching, stars and arrows doodled round it.
-  sketchPaper: () => Art.image(256, 384, (g, w, h) => {
+  sketchPaper: () => Art.later(256, 384, (g, w, h) => {
     g.setFillColor(UIColor.hex(Art.LN.paper).cgColor); g.fill(CGRect(0, 0, w, h));
     g.setStrokeColor(UIColor.hex(0xb8c8e0).cgColor); g.setLineWidth(1.5);
     for (let k = 0; k < 24; k++) { const y = k * 16 + 10; g.move({to: CGPoint(0, y)}); g.addLine({to: CGPoint(w, y)}); }      // ruled
@@ -23592,13 +23616,13 @@ statics(Art, {
     for (const [x, y] of [[40, 50], [210, 60], [50, 300], [200, 290]]) { Art.inkLine(g, [CGPoint(x - 12, y), CGPoint(x + 12, y)], {width: 3, seed: 2}); Art.inkLine(g, [CGPoint(x, y - 12), CGPoint(x, y + 12)], {width: 3, seed: 3}); }
   }),
   /// The Unicorn's mane: stripes of the rainbow, a little ragged at the ends.
-  rainbowMane: () => Art.image(128, 256, (g, w, h) => {
+  rainbowMane: () => Art.later(128, 256, (g, w, h) => {
     const hues = [0xff4a6a, 0xff9a3a, 0xffe04a, 0x5ae06a, 0x4ab8ff, 0x8a6aff, 0xd86aff];
     for (const [i, c] of hues.entries()) { g.setFillColor(UIColor.hex(c).cgColor); g.fill(CGRect(i * w / 7, 0, w / 7 + 1, h)); }
     g.setFillColor(UIColor.gray(1, 0.25).cgColor); for (let k = 0; k < 14; k++) { g.fill(CGRect(k * w / 14, 0, 2, h)); }
   }),
   /// A heart, white, for the Unicorn's trail.
-  heart: () => Art.image(64, 64, {opaque: false}, (g, w, h) => {
+  heart: () => Art.later(64, 64, {opaque: false}, (g, w, h) => {
     g.setFillColor(UIColor.white.cgColor);
     g.move({to: CGPoint(32, 56)}); g.addCurve({to: CGPoint(6, 22), control1: CGPoint(14, 44), control2: CGPoint(4, 34)});
     g.addArc({center: CGPoint(19, 20), radius: 13, startAngle: PI, endAngle: 0, clockwise: false});
@@ -23609,7 +23633,7 @@ statics(Art, {
 
 statics(Art, {
   /// A rainbow's arc, its seven bands soft at the edges, clear inside and out.
-  rainbowArc: () => Art.image(512, 256, {opaque: false}, (g, w, h) => {
+  rainbowArc: () => Art.later(512, 256, {opaque: false}, (g, w, h) => {
     const hues = [0xff4a6a, 0xff9a3a, 0xffe04a, 0x5ae06a, 0x4ab8ff, 0x6a6aff, 0xc86aff];
     const c = CGPoint(w / 2, h), outer = w / 2 - 4, band = outer * 0.29 / 7;
     g.setLineCap('butt');
@@ -23624,7 +23648,7 @@ statics(Art, {
 
 statics(Art, {
   /// The Swordsman's robe: white silk with mountains washed along its hem, bamboo leaves and his seal.
-  inkRobe: () => Art.image(256, 384, (g, w, h) => {
+  inkRobe: () => Art.later(256, 384, (g, w, h) => {
     g.setFillColor(UIColor.hex(0xf4f1ea).cgColor); g.fill(CGRect(0, 0, w, h));
     const d = new Art.PaintDice(29); let x = -20;
     while (x < w + 20) { const pw = d.r(40, 90), ph = d.r(60, 150), px = x + pw / 2; Art.inkPeak(g, [CGPoint(x, h), CGPoint(px - pw * 0.2, h - ph * 0.8), CGPoint(px, h - ph), CGPoint(px + pw * 0.25, h - ph * 0.75), CGPoint(x + pw, h)], {base: h, tone: 0.75, seed: Int(abs(x) + 3)}); x += pw * 0.6; }
@@ -23632,7 +23656,7 @@ statics(Art, {
     Art.seal(g, CGRect(w - 52, 24, 30, 30), "侠");
   }),
   /// An A+ in red, for the Top Student.
-  aPlus: () => Art.image(128, 128, {opaque: false}, (g, w, h) => {
+  aPlus: () => Art.later(128, 128, {opaque: false}, (g, w, h) => {
     g.setFillColor(UIColor.hex(0xfbfaf4).cgColor); g.fillEllipse({in: CGRect(6, 6, w - 12, h - 12)});
     g.setStrokeColor(UIColor.hex(0xd8282a).cgColor); g.setLineWidth(6); g.strokeEllipse({in: CGRect(6, 6, w - 12, h - 12)});
     const ps = new NSMutableParagraphStyle(); ps.alignment = 'center';
@@ -23642,7 +23666,7 @@ statics(Art, {
 
 statics(Art, {
   /// A test paper with full marks, for the Top Student's trail.
-  perfectScore: () => Art.image(96, 128, (g, w, h) => {
+  perfectScore: () => Art.later(96, 128, (g, w, h) => {
     g.setFillColor(UIColor.hex(0xfbfaf4).cgColor); g.fill(CGRect(0, 0, w, h));
     for (let k = 0; k < 9; k++) { g.setFillColor(UIColor.hex(0x9ab8e0).cgColor); g.fill(CGRect(8, 50 + k * 8, w - 16, 1.5)); }
     g.setStrokeColor(UIColor.hex(0xd8282a).cgColor); g.setLineWidth(4); g.strokeEllipse({in: CGRect(14, 6, 68, 40)});
@@ -25805,7 +25829,7 @@ statics(Art, {
   plumeSmall: () => Art.feather$Regalia(32, 96, {gold: false}),
 
   /// A ring of soft gold light, for under the halo.
-  haloGlow: () => Art.image(128, 128, {opaque: false}, (g, w, h) => {
+  haloGlow: () => Art.later(128, 128, {opaque: false}, (g, w, h) => {
     const c = CGPoint(w / 2, h / 2), gold = UIColor.hex(0xffd86a);
     const grad = new CGGradient({colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [gold.withAlphaComponent(0).cgColor, gold.withAlphaComponent(0.35).cgColor, UIColor.hex(0xfff6d8).cgColor, gold.withAlphaComponent(0.35).cgColor, gold.withAlphaComponent(0).cgColor], locations: [0.38, 0.52, 0.58, 0.66, 0.92]});
     if (grad != null) {
@@ -25814,7 +25838,7 @@ statics(Art, {
   }),
 
   /// The Demon's horn, from root (top of the picture) to tip: black, darkening to blood red, rings worn into it.
-  hornSkin: () => Art.image(32, 256, (g, w, h) => {
+  hornSkin: () => Art.later(32, 256, (g, w, h) => {
     const grad = new CGGradient({colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [UIColor.hex(0x120a0a).cgColor, UIColor.hex(0x1e0909).cgColor, UIColor.hex(0x4a0d08).cgColor, UIColor.hex(0x8a1c08).cgColor], locations: [0, 0.45, 0.8, 1]});
     if (grad != null) {
       g.drawLinearGradient(grad, {start: CGPoint.zero, end: CGPoint(0, h), options: []});
@@ -25826,7 +25850,7 @@ statics(Art, {
     g.strokePath();
   }),
   /// The horn's glow: nothing at the root, cracks of fire up the last third, and the tip burning.
-  hornGlow: () => Art.image(32, 256, (g, w, h) => {
+  hornGlow: () => Art.later(32, 256, (g, w, h) => {
     g.setFillColor(UIColor.black.cgColor); g.fill(CGRect(0, 0, w, h));
     const d = new Art.Dice({s: 11});
     g.setStrokeColor(UIColor.hex(0xff4a10).cgColor); g.setLineWidth(1.4);
@@ -25844,7 +25868,7 @@ statics(Art, {
 
   /// Bat-wing skin, from the wrist (top) to the free edge (bottom): dark red, thinner and redder in the middle, darker along the
   /// bones at its sides, with veins running out through it.
-  membrane: () => Art.image(128, 256, (g, w, h) => {
+  membrane: () => Art.later(128, 256, (g, w, h) => {
     const cs = CGColorSpaceCreateDeviceRGB();
     const grad = new CGGradient({colorsSpace: cs, colors: [UIColor.hex(0x2a0406).cgColor, UIColor.hex(0x5e0a0e).cgColor, UIColor.hex(0x4a070a).cgColor, UIColor.hex(0x1c0204).cgColor], locations: [0, 0.4, 0.85, 1]});
     if (grad != null) {
@@ -25857,7 +25881,7 @@ statics(Art, {
     Art.veins(g, w, h, UIColor.hex(0x1a0203, 0.75), 2.2);
   }),
   /// Its glow: the veins faintly alight, and a little red coming through where the skin is thin.
-  membraneGlow: () => Art.image(128, 256, (g, w, h) => {
+  membraneGlow: () => Art.later(128, 256, (g, w, h) => {
     g.setFillColor(UIColor.black.cgColor); g.fill(CGRect(0, 0, w, h));
     const grad = new CGGradient({colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [UIColor.hex(0x000000).cgColor, UIColor.hex(0x3a0604).cgColor, UIColor.hex(0x000000).cgColor], locations: [0.1, 0.5, 0.95]});
     if (grad != null) {
@@ -25866,11 +25890,11 @@ statics(Art, {
     Art.veins(g, w, h, UIColor.hex(0xff3a0e, 0.85), 1.6);
   }),
 
-  ermine: () => Art.image(256, 128, (g, w, h) => { Art.drawErmine(g, CGRect(0, 0, w, h), {seed: 5, spot: 26}); }),
+  ermine: () => Art.later(256, 128, (g, w, h) => { Art.drawErmine(g, CGRect(0, 0, w, h), {seed: 5, spot: 26}); }),
 
   /// The King's mantle: crimson velvet in deep folds strewn with little gold crowns, a gold braid, a wide border of ermine down
   /// both sides and along the hem, and his crest embroidered high on the back: a crowned B in a laurel wreath.
-  mantle: () => Art.image(512, 768, (g, w, h) => {
+  mantle: () => Art.later(512, 768, (g, w, h) => {
     const cs = CGColorSpaceCreateDeviceRGB();
     const v = new CGGradient({colorsSpace: cs, colors: [UIColor.hex(0x58040f).cgColor, UIColor.hex(0xa0142a).cgColor, UIColor.hex(0x68061a).cgColor], locations: [0, 0.5, 1]});
     if (v != null) {
@@ -25916,7 +25940,7 @@ statics(Art, {
     Art.drawErmine(g, CGRect(0, h - hem, w, hem), {seed: 23, spot: 24});
   }),
   /// The face of his medal: gold struck with a crown over his B, a beaded rim.
-  royalMedal: () => Art.image(128, 128, (g, w, h) => {
+  royalMedal: () => Art.later(128, 128, (g, w, h) => {
     const c = CGPoint(w / 2, h / 2);
     const grad = new CGGradient({colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [UIColor.hex(0xfff0a8).cgColor, UIColor.hex(0xe8b83a).cgColor, UIColor.hex(0xa8741a).cgColor], locations: [0, 0.6, 1]});
     if (grad != null) {
@@ -25931,7 +25955,7 @@ statics(Art, {
     "B".draw({in: CGRect(0, 34, w, 80), withAttributes: new Map([['font', font], ['foregroundColor', UIColor.hex(0xfff0b0)], ['paragraphStyle', p]])});
   }),
   /// A soft round puff, white, clear at its edge: fire and smoke are made of these.
-  puff: () => Art.image(64, 64, {opaque: false}, (g, w, h) => {
+  puff: () => Art.later(64, 64, {opaque: false}, (g, w, h) => {
     const c = CGPoint(w / 2, h / 2);
     const grad = new CGGradient({colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [UIColor.gray(1, 1).cgColor, UIColor.gray(1, 0.75).cgColor, UIColor.gray(1, 0).cgColor], locations: [0, 0.4, 1]});
     if (grad != null) {
@@ -25939,7 +25963,7 @@ statics(Art, {
     }
   }),
   /// A red rose petal, for the King's trail.
-  petal: () => Art.image(48, 64, {opaque: false}, (g, w, h) => {
+  petal: () => Art.later(48, 64, {opaque: false}, (g, w, h) => {
     const p = new UIBezierPath(); p.move({to: CGPoint(w / 2, h - 4)});
     p.addCurve({to: CGPoint(w / 2, 6), controlPoint1: CGPoint(-w * 0.1, h * 0.55), controlPoint2: CGPoint(w * 0.12, 0)});
     p.addCurve({to: CGPoint(w / 2, h - 4), controlPoint1: CGPoint(w * 0.88, 0), controlPoint2: CGPoint(w * 1.1, h * 0.55)}); p.close();
@@ -29483,7 +29507,7 @@ statics(Suit, {
     [0.560, 0.248, 0.100, 0.137], [0.600, 0.180, 0.070, 0.116], [0.635, 0.092, 0.050, 0.100]].map(([y, hx, zf, zb]) => tup({y, hx, zf, zb})),
 
   /// The jacket's cloth: the V cut clean out of it (the shirt and the tie show through), the fronts cut away at the hem, seams, darts, a vent.
-  jacketPicture: () => Art.image(Int(Suit.W), Int(Suit.H), {opaque: false}, (g, w, h) => {
+  jacketPicture: () => Art.later(Int(Suit.W), Int(Suit.H), {opaque: false}, (g, w, h) => {
     const cx = Suit.cx, button = Suit.button, P = Suit.P, line = Suit.line, ink = Suit.ink;
     Suit.wool(g, CGRect(0, 0, w, h), {every: 16});
     for (const s of [-1, 1]) {
@@ -29502,7 +29526,7 @@ statics(Suit, {
 
   /// What lies on a jacket, on the shell just outside it - everything else clear: the collar round his neck, the two lapels with
   /// their notches, the flaps of the pockets, the breast pocket and its white square, the buttons.
-  trimPicture: () => Art.image(Int(Suit.W), Int(Suit.H), {opaque: false}, (g, w, h) => {
+  trimPicture: () => Art.later(Int(Suit.W), Int(Suit.H), {opaque: false}, (g, w, h) => {
     const cx = Suit.cx, button = Suit.button, P = Suit.P, line = Suit.line, ink = Suit.ink;
     g.clear(CGRect(0, 0, w, h));
     const face = UIColor.hex(Suit.navy).mixed(UIColor.white, 0.06).cgColor;
@@ -29545,7 +29569,7 @@ statics(Suit, {
 
   /// His T-shirt as the shirt (its own layout: 1024 x 512, the hem at y = 434): white down the front where the jacket is open -
   /// a placket, buttons, the shade of the lapels - and the jacket's navy everywhere else, so nothing of it shows through a seam.
-  shirtPicture: () => Art.image(1024, 512, (g, w, h) => {
+  shirtPicture: () => Art.later(1024, 512, (g, w, h) => {
     const cx = Suit.cx, P = Suit.P, line = Suit.line;
     g.setFillColor(Suit.col(Suit.navy)); g.fill(CGRect(0, 0, w, h));
     Suit.fill(g, [P(cx - 160, 0), P(cx + 160, 0), P(cx + 70, 360), P(cx - 70, 360)], Suit.col(Suit.shirt));
@@ -29559,7 +29583,7 @@ statics(Suit, {
   }),
 
   /// The shirt collar's two points, cut out of its band (the band is 2.9 radians of his neck: the middle is the front).
-  collarPicture: () => Art.image(256, 128, {opaque: false}, (g, w, h) => {
+  collarPicture: () => Art.later(256, 128, {opaque: false}, (g, w, h) => {
     const P = Suit.P;
     g.clear(CGRect(0, 0, w, h));
     for (const s of [-1, 1]) {
@@ -29571,10 +29595,10 @@ statics(Suit, {
   }),
 
   /// The trousers' and the sleeves' cloth: one chalk stripe of the jacket's, to be repeated round a leg or an arm.
-  stripe: () => Art.image(64, 64, (g, w, h) => { Suit.wool(g, CGRect(0, 0, w, h), {every: 64}); }),
+  stripe: () => Art.later(64, 64, (g, w, h) => { Suit.wool(g, CGRect(0, 0, w, h), {every: 64}); }),
 
   /// The tie's silk: burgundy, ribbed on the slant, a fine gold line now and then.
-  silk: () => Art.image(64, 256, (g, w, h) => {
+  silk: () => Art.later(64, 256, (g, w, h) => {
     const P = Suit.P;
     g.setFillColor(Suit.col(Suit.tie)); g.fill(CGRect(0, 0, w, h));
     let k = -h; let n = 0;
@@ -29583,7 +29607,7 @@ statics(Suit, {
   }),
 
   /// A business card, for his trail: white, a gold B, a line of small print.
-  card: () => Art.image(96, 60, {opaque: false}, (g, w, h) => {
+  card: () => Art.later(96, 60, {opaque: false}, (g, w, h) => {
     g.setFillColor(UIColor.white.cgColor); g.addPath(new UIBezierPath({roundedRect: CGRect(3, 3, w - 6, h - 6), cornerRadius: 6}).cgPath); g.fillPath();
     const p = new NSMutableParagraphStyle(); p.alignment = 'center';
     "B".draw({in: CGRect(8, 9, 30, 40), withAttributes: new Map([['font', UIFont.systemFont({ofSize: 32, weight: 'black'})], ['foregroundColor', UIColor.hex(Suit.gold)], ['paragraphStyle', p]])});
@@ -42273,17 +42297,48 @@ const $Boot = {
     } catch (e) { $Boot.fail($Boot.t('Could not load the game files. Check the connection, then reload the page.'), e); return; }
     // (2026-12-07) The props of the city he starts in (crates to jump, about 1 MB), so the first run has them; never waits more than 3 s.
     try { await Promise.race([Models.$fetch(Models.used({by: Theme.current.place})), new Promise(r => setTimeout(r, 3000))]); } catch (e) { console.warn('boot props', e); }
+    // (Round 27, his word: "laggy and stuck on the intro") The game is built and started NOW, behind the start screen, while its film
+    // plays (the film is the compositor's: it does not need this thread). Before, all of it ran after the Play click: the page stood
+    // still for seconds, then the game's own opening stuttered while its first pictures, programs and sounds were made. The game's
+    // clock is held at the first moment of its opening ($bootHold, read in Game.4.js) until Play; once it is warm it stops drawing.
+    const auto = UserDefaults.standard.bool({forKey: 'autostart'}) || UserDefaults.standard.bool({forKey: 'autopilot'});      // tests: no gesture, no hold
+    const start = $Boot.el('start');
+    $Boot.progress(0.8, 1);
+    if (!auto) {
+      globalThis.$bootHold = 1;
+      const quiet = e => { if (globalThis.$bootHold) e.stopPropagation(); };      // no key reaches the game under the start screen (window, capture: listeners here still hear it)
+      window.addEventListener('keydown', quiet, true); window.addEventListener('keyup', quiet, true);
+      await new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));      // (the bar is painted first)
+    }
+    try { $Boot.app = new BruceRunApp(); SwiftUIKit.launch($Boot.app, $Boot.el('app')); }
+    catch (e) { globalThis.$bootHold = 0; $Boot.fail($Boot.t('The game could not start.'), e); throw e; }
+    // Play lights up as soon as the game has drawn its first frames; the rest (sounds, later pictures) goes on being made behind the
+    // start screen until the click, and once nothing is left the game stops drawing ($bootHold 2) until then.
+    if (!auto) { $Boot.progress(0.9, 1); await $Boot.warm(3, false); $Boot.warm(12, true).then(() => { if (globalThis.$bootHold === 1) globalThis.$bootHold = 2; }); }
     $Boot.progress(1, 1);
     $Boot.el('start-sub').textContent = $Boot.t('Ready');
     const play = $Boot.el('start-play'); play.disabled = false; play.focus();
-    if (UserDefaults.standard.bool({forKey: 'autostart'}) || UserDefaults.standard.bool({forKey: 'autopilot'})) {}   // tests: no gesture needed
-    else await $Boot.waitForGesture();
+    if (!auto) await $Boot.waitForGesture();
     try { WebAudio.unlock(); } catch (e) { console.warn('audio unlock', e); }
-    const start = $Boot.el('start'); start.classList.add('gone'); setTimeout(() => start.remove(), 600);
-    try { $Boot.app = new BruceRunApp(); SwiftUIKit.launch($Boot.app, $Boot.el('app')); }
-    catch (e) { $Boot.fail($Boot.t('The game could not start.'), e); start.classList.remove('gone'); throw e; }
+    try { $SCNQuality.quietUntil = Math.max($SCNQuality.quietUntil || 0, performance.now() + 1500); } catch {}
+    globalThis.$bootHold = 0;
+    start.classList.add('gone'); setTimeout(() => start.remove(), 600);
     window.BRUCE_READY = true;
     try { $Save.boot(); } catch (e) { console.warn('save boot', e); }      // Round 7A: keep storage for good; a note when this window cannot keep it
+  },
+  /** The game under the start screen has drawn `frames` frames and, with `idle`, has nothing left to make (queued work, programs, pictures). 8 s at most. */
+  warm(frames, idle) {
+    const f0 = $Boot.f0 ??= SCNFrame.frame, t0 = performance.now();
+    return new Promise(resolve => {
+      let calm = 0;
+      const check = () => {
+        const busy = idle && ($bgQ.length > 0 || $SCNAsync.objs.length > 0 || $SCNAsync.texQ.length > 0 || $SCNTexQueue.list.length > 0 || $SCNTexQueue.flying > 0 || $SCNTexQueue.ready.length > 0);
+        calm = (SCNFrame.frame - f0 >= frames && !busy) ? calm + 1 : 0;
+        if (calm >= (idle ? 3 : 1) || !globalThis.$bootHold || performance.now() - t0 > 8000) { if (DEBUG) console.log(`BR warm (${frames}${idle ? ', idle' : ''}) in ${Math.round(performance.now() - t0)} ms, ${SCNFrame.frame - f0} frames`); resolve(); return; }
+        setTimeout(check, idle ? 100 : 30);
+      };
+      setTimeout(check, 30);
+    });
   },
 };
 // Tilt without a phone (Pocket Court on a Chromebook): the arrow keys / WASD held tip the "phone" that way (CMMotionManager.$virtual);
