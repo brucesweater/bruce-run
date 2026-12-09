@@ -6127,10 +6127,31 @@ class SCNView extends UIView {
     const was = r.getRenderTarget(), into = typeof SCNPost !== 'undefined' ? SCNPost.$sceneTarget(this) : null;
     r.setRenderTarget(into);
     if (sync) { try { r.compile(group, cam, this.$scene3); } catch (e) { $scnLogOnce(e); } r.setRenderTarget(was); $SCNTexQueue.add(r, group); finish(true); return true; }
-    const pr = $scnCompileAsync(r, group, cam, this.$scene3);      // (its compile() runs now, under this target; then it waits for the programs)
     r.setRenderTarget(was);
     $SCNTexQueue.add(r, group);
-    pr.then(() => finish(true), e => { $scnLogOnce(e); finish(false); });
+    // (Round 27) The programs are started a few meshes at a time, in slots after drawn frames (8 ms each): compile() of a whole city in
+    // one call was a single stall of 0.33 s at a Chromebook's speed (the longest of a door coming in sight). Then it waits for them.
+    const meshes = [], lights = [];
+    group.traverse(o => { if (o.isMesh || o.isPoints || o.isLine || o.isSprite) meshes.push(o); else if (o.isLight) lights.push(o); });
+    const all = new Set(), view = this, scene3 = this.$scene3; let at = 0;
+    const part = { traverse(fn) { const t0 = performance.now(); while (at < meshes.length) { fn(meshes[at++]); if (performance.now() - t0 > 8) break; } }, traverseVisible(fn) { for (const l of lights) fn(l); } };
+    const wait = () => new Promise(resolve => {
+      const check = () => {
+        for (const m of all) { const p = r.properties.get(m).currentProgram; if (!p || p.isReady()) all.delete(m); }
+        if (all.size === 0) { resolve(); return; }
+        setTimeout(check, 10);
+      };
+      if (r.extensions.get('KHR_parallel_shader_compile') !== null) check(); else setTimeout(check, 10);
+    });
+    const slot = () => {
+      if (view.$renderer !== r || view.$scene3 !== scene3) { finish(false); return; }      // the view was torn down or shows another scene since
+      const before = r.getRenderTarget(); let ok = true;
+      try { r.setRenderTarget(into); for (const m of r.compile(part, cam, scene3)) all.add(m); } catch (e) { $scnLogOnce(e); ok = false; }
+      r.setRenderTarget(before);
+      if (ok && at < meshes.length) { $bgSlot(slot); return; }
+      wait().then(() => finish(ok), e => { $scnLogOnce(e); finish(false); });
+    };
+    slot();
     return true;
   }
   /** Web-only: compiles ahead the programs `nodes` will need after a later change of their materials (shader modifiers set at a
@@ -11672,7 +11693,7 @@ class Art {
     const img = new UIImage({scale: 1});
     const keep = v => Object.defineProperty(img, 'cgImage', {value: v, writable: true, configurable: true, enumerable: true});
     Object.defineProperty(img, 'cgImage', {configurable: true, enumerable: true, set: keep,
-      get() { const cg = Dice.art(() => Art.image(w, h, opts, draw)).cgImage; keep(cg); if (DEBUG) { Art.$drawnLater = (Art.$drawnLater ?? 0) + 1; (Art.$laterWho ??= []).push(new Error().stack.split("\n").slice(2, 9).map(x => x.trim().split(" ")[1]).join(" < ")); } return cg; }});
+      get() { const cg = Dice.art(() => Art.image(w, h, opts, draw)).cgImage; keep(cg); return cg; }});
     return img;
   }
   static image(w, h, opts, draw) {
@@ -15364,27 +15385,40 @@ extend(Game, class {
 
   /// The city's surfaces as they will be dressed (sky photograph, ground, walls, crates), on spare materials: handed to the renderer
   /// ahead of time, their pictures are loaded and their shaders built before the real ones are switched over to them.
-  static look(t) {
-    let out = [];
-    const deck = new SCNMaterial(); Art.deck(deck, t); out.append(deck);
+  static look(t) { let out = []; for (const step of Game.lookSteps(t)) out.append_contentsOf(step()); return out; }
+  /// (web, round 27) The same, a piece a step (each returns its materials, in look's order): a city warmed ahead of a door has each
+  /// piece in its own slot after a frame - all at once they were one stall of up to a quarter of a second at a Chromebook's speed.
+  static lookSteps(t) {
+    let steps = [];
+    steps.append(() => { const deck = new SCNMaterial(); Art.deck(deck, t); return [deck]; });
     const own = t.place === Place.desMoines ? "barn" : t.place === Place.beijing ? "citywall" : null;
     for (let i = 0; i < Art.facades.count; i++) {
-      const m = Art.material(Art.facades[i], {emission: Art.facadeGlow, glow: 0.3, repeats: true});
-      if (own != null) { if (!Art.real(m, {skin: own})) { m.diffuse.contents = Art.skin(own); } } else { Art.facade(m, t.place, i); }
-      out.append(m);
+      steps.append(() => {
+        const m = Art.material(Art.facades[i], {emission: Art.facadeGlow, glow: 0.3, repeats: true});
+        if (own != null) { if (!Art.real(m, {skin: own})) { m.diffuse.contents = Art.skin(own); } } else { Art.facade(m, t.place, i); }
+        return [m];
+      });
     }
-    const crate = Art.material(Art.crate); crate.diffuse.contents = Art.crateSkin(t.place); out.append(crate);
-    const wall = Art.material(UIColor.hex(0x232842)); wall.diffuse.contents = Art.wallSkin(t.place); wall.emission.contents = Art.wallSkin(t.place, {lit: true}); out.append(wall);
-    const photo = Art.pic(t.sky.file);
-    if (photo != null) { const sky = new SCNMaterial(); sky.diffuse.contents = photo; sky.diffuse.mipFilter = 'linear'; out.append(sky); }
-    if (t.place === Place.codeCity) { const sky = new SCNMaterial(); sky.diffuse.contents = Art.codeSky(); out.append(sky); }
-    if (t.place === Place.lineCity || t.place.world) { const sky = new SCNMaterial(); sky.diffuse.contents = Art.worldSky(t.place); out.append(sky); }
+    steps.append(() => { const crate = Art.material(Art.crate); crate.diffuse.contents = Art.crateSkin(t.place); return [crate]; });
+    steps.append(() => { const wall = Art.material(UIColor.hex(0x232842)); wall.diffuse.contents = Art.wallSkin(t.place); wall.emission.contents = Art.wallSkin(t.place, {lit: true}); return [wall]; });
+    steps.append(() => {
+      let out = [];
+      const photo = Art.pic(t.sky.file);
+      if (photo != null) { const sky = new SCNMaterial(); sky.diffuse.contents = photo; sky.diffuse.mipFilter = 'linear'; out.append(sky); }
+      // (web, round 27: sampled as the real sky will sample them - applyTheme's settings. A picture's GPU copy is kept per sampling, so a
+      // spare with other settings warmed a copy the sky never used: the 1024-pixel sky was uploaded again inside the frame of the door)
+      if (t.place === Place.codeCity) { const sky = new SCNMaterial(); sky.diffuse.contents = Art.codeSky(); sky.diffuse.mipFilter = 'linear'; sky.diffuse.wrapS = 'repeat'; sky.diffuse.wrapT = 'repeat'; out.append(sky); }
+      if (t.place === Place.lineCity || t.place.world) { const sky = new SCNMaterial(); sky.diffuse.contents = Art.worldSky(t.place); sky.diffuse.magnificationFilter = 'linear'; sky.diffuse.mipFilter = 'linear'; out.append(sky); }
+      return out;
+    });
     if (t.place === Place.starryNight) {                                    // the painted sky, and the swirl and the easel's canvas, painted ahead too
-      const sky = new SCNMaterial(); sky.diffuse.contents = Art.starrySky(); sky.diffuse.mipFilter = 'linear'; out.append(sky);
-      const swirl = Art.material(Art.swirlDisc, {lighting: 'constant', emission: Art.swirlDisc, glow: 0.9}); swirl.isDoubleSided = true; swirl.writesToDepthBuffer = false; out.append(swirl);
-      out.append(Art.material(Art.skin("vgcanvas"), {emission: Art.skin("vgcanvaslit"), glow: 0.8}));
+      steps.append(() => { const sky = new SCNMaterial(); sky.diffuse.contents = Art.starrySky(); sky.diffuse.mipFilter = 'linear'; return [sky]; });
+      steps.append(() => {
+        const swirl = Art.material(Art.swirlDisc, {lighting: 'constant', emission: Art.swirlDisc, glow: 0.9}); swirl.isDoubleSided = true; swirl.writesToDepthBuffer = false;
+        return [swirl, Art.material(Art.skin("vgcanvas"), {emission: Art.skin("vgcanvaslit"), glow: 0.8})];
+      });
     }
-    return out;
+    return steps;
   }
 
   /// Props for the opening chase: a pipe to slide under, a crate to vault, and the drone that is after him. Gone once the title is up.
@@ -18477,7 +18511,7 @@ extend(Game, class {
     Art.warm(Theme.all[to], images => {
       const t = Theme.all[to];
       let mats = images.map(img => { const m = new SCNMaterial(); m.diffuse.contents = img; return m; });
-      let city, marks, props, sky;
+      let city, marks, props, sky; const here0 = Theme.current;
       // (web: each piece in its own step, spread over frames by $bgSteps - the Swift builds them on a background thread)
       $bgSteps([
         () => { city = Scenery.built(t); },
@@ -18486,8 +18520,8 @@ extend(Game, class {
         () => { props = Models.used({by: t.place}).compactMap(x => Models.node(x)); },
         () => { sky = Game.skyline(t.place); mats.append(sky); },
         () => { SCNBackground.$ahead(this.view, t.place === Place.starryNight ? Art.starryLight() : (t.place === Place.lineCity || t.place.world) ? Art.worldLight(t.place) : t.place === Place.codeCity ? Art.codeLight() : Art.realFile(t.sky.file) != null ? Art.light(t.sky.file) : null); },      // (web, round 11: its lighting environment filtered ahead, as light() in switchTo will set it: was made inside the switch frame)
-        () => { mats.append_contentsOf(Art.decodingAhead({for: to}, () => Game.look(t))); },
-        () => { if (Theme.partner(to) === Theme.index) { const here = Theme.current; mats.append_contentsOf(Art.decodingAhead({for: here.place.rawValue}, () => Game.look(here))); } },      // the half he is in, too: so the way back decodes nothing either
+        ...Game.lookSteps(t).map(step => () => { mats.append_contentsOf(Art.decodingAhead({for: to}, step)); }),      // (web, round 27: a piece a step, Game.lookSteps)
+        ...Game.lookSteps(here0).map(step => () => { if (Theme.partner(to) === Theme.index && Theme.current === here0) mats.append_contentsOf(Art.decodingAhead({for: here0.place.rawValue}, step)); }),      // the half he is in, too: so the way back decodes nothing either
       ], () => this.$warmed(to, t, mats, city, marks, props, sky));
     });
   }
