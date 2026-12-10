@@ -2078,7 +2078,7 @@ class CKError extends Error {
 CKError.Code = Object.freeze(Object.fromEntries(['internalError', 'partialFailure', 'networkUnavailable', 'networkFailure', 'badContainer', 'serviceUnavailable',
   'requestRateLimited', 'missingEntitlement', 'notAuthenticated', 'permissionFailure', 'unknownItem', 'invalidArguments', 'serverRecordChanged',
   'zoneBusy', 'operationCancelled', 'quotaExceeded', 'accountTemporarilyUnavailable'].map(c => [c, c])));
-// what cannot be done on the web (writes, the private database, the user's record): fails as an unconfigured container
+// what cannot be done on the web (the private database; writes while no rank relay is set): fails as an unconfigured container
 const $ckNo = () => Promise.reject(new CKError('badContainer'));
 /** The REST side: container → API token (Production, allowed origin https://brucesweater.github.io only; public by design, read-only use). */
 const $CK = {
@@ -2132,13 +2132,15 @@ class CKContainer {
   static default() { return new CKContainer(); }
   get publicCloudDatabase() { return new CKDatabase('public', this.containerIdentifier); }
   get privateCloudDatabase() { return new CKDatabase('private', this.containerIdentifier); }
-  /** → 'noAccount' (CKAccountStatus as a string) */
-  async accountStatus() { return 'noAccount'; }
-  userRecordID() { return $ckNo(); }
+  /** → 'noAccount' (CKAccountStatus as a string); 'available' when the rank relay is set (Round 28, src/web/82-rank.js): a web
+   *  player has no iCloud account, their "user record" is a key kept in this browser. */
+  async accountStatus() { return typeof $Rank !== 'undefined' && $Rank.on ? 'available' : 'noAccount'; }
+  async userRecordID() { if (!(typeof $Rank !== 'undefined' && $Rank.on)) return $ckNo(); return new CKRecord.ID({ recordName: await $Rank.id() }); }
 }
 class CKDatabase {
   constructor(scope, container = null) { this.databaseScope = scope; this.$container = container; Object.freeze(this); }
-  record(o) { return $ckNo(); }
+  /** record({for: id}) → the player's own record through the rank relay (public database; nothing else can be fetched by name on the web). */
+  record(o) { if (this.databaseScope !== 'public' || !(typeof $Rank !== 'undefined' && $Rank.on)) return $ckNo(); return $Rank.record(o.for); }
   /** records({matching: CKQuery, desiredKeys, resultsLimit}) / records({continuingMatchFrom: cursor, desiredKeys, resultsLimit})
    *  → [[[CKRecord.ID, Result.success(CKRecord)]...], CKQueryOperation.Cursor or null]. Public database only (read). */
   async records(o) {
@@ -2161,8 +2163,14 @@ class CKDatabase {
     });
     return [out, j.continuationMarker ? new CKQueryOperation.Cursor(q, j.continuationMarker) : null];
   }
-  modifyRecords(o) { return $ckNo(); }
-  save(r) { return $ckNo(); }
+  /** modifyRecords({saving, deleting, savePolicy}) : through the rank relay - his own Player record saved or deleted, a Report made. */
+  async modifyRecords(o) {
+    if (this.databaseScope !== 'public' || !(typeof $Rank !== 'undefined' && $Rank.on)) return $ckNo();
+    for (const r of o.saving ?? []) await $Rank.save(r);
+    if ((o.deleting ?? []).length > 0) await $Rank.remove();
+    return [[], []];
+  }
+  save(r) { return this.modifyRecords({ saving: [r], deleting: [] }).then(() => r); }
   deleteRecord(o) { return $ckNo(); }
   add(op) {}
 }
@@ -3872,6 +3880,7 @@ class SCNNode {
     this.$cons = null; this.$skinner = null; this.$morpher = null; this.$ps = null; this.$acts = null; this.$paused = false;
     this.$obj = null; this.$mesh = null; this.$eop = 1; this.$unsubs = null; this.$lt = null; this.$sceneOf = null; this.$prepAt = 0; this.$idle = 0;
     this.$bat = null; this.$noBatch = false; this.$touchAt = -1e9;      // (web: static batching, 43-scenekit-batch.js)
+    this.$merge = null;                                                  // (web, round 29: a merge still to come, Scenery.$finishMerge)
     if (o != null) { if (DEBUG) checkKeys(o, ['geometry'], 'SCNNode'); if (o.geometry) this.geometry = o.geometry; }
   }
 
@@ -4112,6 +4121,7 @@ class SCNNode {
     c.$geo = this.$geo; c.$light = this.$light; c.$cam = this.$cam; c.$op = this.$op; c.$hidden = this.$hidden; c.$cast = this.$cast;
     c.$order = this.$order; c.$mask = this.$mask; c.$cons = this.$cons ? this.$cons.slice() : null; c.$morpher = this.$morpher; c.$paused = this.$paused;
     if (this.$skinner) c.$skinner = this.$skinner;
+    if (this.$merge) { c.$merge = this.$merge; this.$merge.clones.push(c); }      // (round 29: the copy is merged with it)
     const k = this.$kids;
     if (k) { c.$kids = new Array(k.length); for (let i = 0; i < k.length; i++) { const cc = k[i].clone(); cc.$parent = c; c.$kids[i] = cc; } }
     return c;
@@ -4299,6 +4309,14 @@ function $scnFreshWorld(o) {
  *  additive material that writes no depth (adding light is the same in any order). Everything else keeps the two passes. */
 function $scnOnePass(r, s, c, g, m) {
   if (m.transparent === true) m.forceSinglePass = this.$flat === true || (m.isMeshBasicMaterial === true && m.blending === THREE.AdditiveBlending && m.depthWrite === false);
+}
+/** (round 29) The same choice made before a shader is compiled ahead (prepare, $SCNAsync.flush): three compiles the two-pass shaders
+ *  of a see-through two-sided material unless forceSinglePass is set, so the one-pass shader of every flat picture of a new city
+ *  (a standee, a sign, a cut-out) was compiled when it was first drawn - at the door. */
+function $scnOnePassAhead(o) {
+  if (o.onBeforeRender !== $scnOnePass) return;
+  const ms = Array.isArray(o.material) ? o.material : o.material ? [o.material] : [];
+  for (const m of ms) $scnOnePass.call(o, null, null, null, null, m);
 }
 function $scnBuildMesh(n) {
   const g = n.$geo, rec = g.$acquire();
@@ -5664,18 +5682,37 @@ const $SCNAsync = {
   uploads() {
     if (!this.texQ.length) return;
     const t0 = performance.now(); let n = 0;
-    while (this.texQ.length && (n === 0 || performance.now() - t0 < 6)) {
-      const t = this.texQ.shift(); this.texSeen.delete(t);
+    for (let i = 0; i < this.texQ.length && (n === 0 || performance.now() - t0 < 6); ) {
+      const t = this.texQ[i], img = t.image;
+      // (round 29: a picture file is decoded on another thread first, as $SCNTexQueue does - the material stays held meanwhile (at
+      //  most 90 frames, then three uploads it itself). Uploading the <img> as it is decoded it here, on the main thread: a 1024²
+      //  photo, 70 ms, the first time a city's crates showed their boards.)
+      if (this.decodable(t, img)) {
+        let d = this.dec.get(t);
+        if (d == null) { d = {bmp: undefined}; this.dec.set(t, d); $SCNTex.decode(img).then(b => { d.bmp = b ?? null; }); }
+        if (d.bmp === undefined) { i++; continue; }                         // (still decoding: a later frame)
+        this.texQ.splice(i, 1); this.texSeen.delete(t); this.dec.delete(t);
+        const bmp = d.bmp, src = t.source;
+        if (bmp == null || src.data !== img || this.props.get(t).__webglTexture !== undefined) { if (bmp) bmp.close(); if (bmp == null) { try { this.r.initTexture(t); } catch (e) { $scnLogOnce(e); } n++; } continue; }
+        try { src.data = bmp; this.r.initTexture(t); } catch (e) { $scnLogOnce(e); } finally { src.data = img; bmp.close(); }
+        n++; continue;
+      }
+      this.texQ.splice(i, 1); this.texSeen.delete(t);
       try { this.r.initTexture(t); } catch (e) { $scnLogOnce(e); }
       n++;
     }
+  },
+  dec: new WeakMap(),
+  decodable(t, img) {
+    return typeof $SCNTexQueue !== 'undefined' && !$SCNTexQueue.off && typeof createImageBitmap === 'function' && typeof HTMLImageElement !== 'undefined' &&
+      img instanceof HTMLImageElement && !t.flipY && !t.premultiplyAlpha && (this.dec.has(t) || $SCNTex.canBmp(img));
   },
   /** After a frame: starts the programs of what was held. */
   flush(view) {
     this.uploads();
     if (!this.objs.length) return;
     const objs = this.objs; this.objs = [];
-    const r = this.r, fake = { traverse(cb) { for (const o of objs) cb(o); }, traverseVisible() {} };
+    const r = this.r, fake = { traverse(cb) { for (const o of objs) { $scnOnePassAhead(o); cb(o); } }, traverseVisible() {} };
     const was = r.getRenderTarget();
     let pr;
     try { r.setRenderTarget(typeof SCNPost !== 'undefined' ? SCNPost.$sceneTarget(view) : null); pr = $scnCompileAsync(r, fake, view.$camera, view.$scene3); }
@@ -6126,7 +6163,7 @@ class SCNView extends UIView {
     // compiled again at first sight (the output colour space is part of every shader's key)
     const was = r.getRenderTarget(), into = typeof SCNPost !== 'undefined' ? SCNPost.$sceneTarget(this) : null;
     r.setRenderTarget(into);
-    if (sync) { try { r.compile(group, cam, this.$scene3); } catch (e) { $scnLogOnce(e); } r.setRenderTarget(was); $SCNTexQueue.add(r, group); finish(true); return true; }
+    if (sync) { try { group.traverse($scnOnePassAhead); r.compile(group, cam, this.$scene3); } catch (e) { $scnLogOnce(e); } r.setRenderTarget(was); $SCNTexQueue.add(r, group); finish(true); return true; }
     r.setRenderTarget(was);
     $SCNTexQueue.add(r, group);
     // (Round 27) The programs are started a few meshes at a time, in slots after drawn frames (8 ms each): compile() of a whole city in
@@ -6134,7 +6171,7 @@ class SCNView extends UIView {
     const meshes = [], lights = [];
     group.traverse(o => { if (o.isMesh || o.isPoints || o.isLine || o.isSprite) meshes.push(o); else if (o.isLight) lights.push(o); });
     const all = new Set(), view = this, scene3 = this.$scene3; let at = 0;
-    const part = { traverse(fn) { const t0 = performance.now(); while (at < meshes.length) { fn(meshes[at++]); if (performance.now() - t0 > 8) break; } }, traverseVisible(fn) { for (const l of lights) fn(l); } };
+    const part = { traverse(fn) { const t0 = performance.now(); while (at < meshes.length) { const o = meshes[at++]; $scnOnePassAhead(o); fn(o); if (performance.now() - t0 > 8) break; } }, traverseVisible(fn) { for (const l of lights) fn(l); } };
     const wait = () => new Promise(resolve => {
       const check = () => {
         for (const m of all) { const p = r.properties.get(m).currentProgram; if (!p || p.isReady()) all.delete(m); }
@@ -6679,7 +6716,10 @@ function $scnInstPump(view) {
     const mat = mesh.material; if (!$scnBatchMatOK(mat)) continue;
     let o = mesh, vis = true, top = null; for (; o; o = o.parent) { if (!o.visible) { vis = false; break; } top = o; }
     if (!vis || top !== scene) continue;
-    const key = mesh.geometry.id + '|' + mat.id + '|' + (mesh.castShadow ? 1 : 0) + '|' + mesh.renderOrder;
+    // (round 29: the key is kept on the mesh and made again only when what it is made of changes - not a new string per mesh per frame)
+    const gid = mesh.geometry.id, cast = mesh.castShadow ? 1 : 0, ord = mesh.renderOrder;
+    let key = mesh.$ik;
+    if (key === undefined || mesh.$ikG !== gid || mesh.$ikM !== mat.id || mesh.$ikC !== cast || mesh.$ikO !== ord) { key = mesh.$ik = gid + '|' + mat.id + '|' + cast + '|' + ord; mesh.$ikG = gid; mesh.$ikM = mat.id; mesh.$ikC = cast; mesh.$ikO = ord; }
     let g = I.groups.get(key);
     if (!g) I.groups.set(key, g = { im: null, cap: 0, n: 0, list: [], geo: mesh.geometry, mat, cast: mesh.castShadow, order: mesh.renderOrder, age: 0 });
     g.list[g.n++] = mesh;
@@ -9118,12 +9158,36 @@ function $swImgSrc(ui, host) {
     return null;
   }
   if (el.tagName === 'IMG') return el.currentSrc || el.src;
-  const v = cg.$version ?? 0, c = $swImgUrls.get(cg);
+  const v = cg.$version ?? 0; let c = $swImgUrls.get(cg);
+  if (c && c.v === v && !c.busy) return c.u;
+  // (round 29) The picture is put in a file by the browser off the main thread (toBlob) and shown from it: toDataURL packed it on the
+  // spot (27 ms for a city's card at a door, at a Chromebook's speed). Until it is ready the last version is shown (or nothing, a few
+  // frames), and the views asking are drawn again then.
+  if (typeof el.toBlob === 'function' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    if (!c || c.v !== v) {
+      const last = c; c = { v, u: last?.u ?? null, busy: true, hosts: new Set(), last };
+      $swImgUrls.set(cg, c);
+      const mine = c;
+      const done = u => {
+        if ($swImgUrls.get(cg) !== mine) { if (u) URL.revokeObjectURL(u); return; }
+        if (mine.last && mine.last.u) URL.revokeObjectURL(mine.last.u);
+        mine.last = null; mine.u = u; mine.busy = false;
+        if (u) $swImgGone?.register(cg, u, mine);
+        const hs = [...mine.hosts]; mine.hosts.clear(); for (const x of hs) $swDirtyAdd(x);
+      };
+      try { el.toBlob(b => done(b ? URL.createObjectURL(b) : null)); } catch (e) { if (DEBUG) console.warn('Image: cannot read canvas', e); done(null); }
+      if (mine.last?.u) $swImgGone?.unregister(mine.last);
+    }
+    if (c.busy && host) c.hosts.add(host);
+    return c.u;
+  }
   if (c && c.v === v) return c.u;
   let u = null; try { u = el.toDataURL(); } catch (e) { if (DEBUG) console.warn('Image: cannot read canvas', e); }
   $swImgUrls.set(cg, { v, u });
   return u;
 }
+/** (round 29) A picture's file is let go once the picture itself is. */
+const $swImgGone = typeof FinalizationRegistry === 'function' ? new FinalizationRegistry(u => { try { URL.revokeObjectURL(u); } catch {} }) : null;
 class Image extends View {
   constructor(o) {
     super();
@@ -12348,6 +12412,8 @@ extend(Sound, class {
         const t0 = CFAbsoluteTimeGetCurrent();
         loop = this.compose(i);
         NSLog("BR compose %d took %.0f ms", i, (CFAbsoluteTimeGetCurrent() - t0) * 1000);
+        { const l = loop, ctx = typeof WebAudio !== 'undefined' ? WebAudio.$ctx : null;      // (web, round 29: its sound copy made now, in a slot of its own - it was made when the tune started, at a city door: 17 ms)
+          if (ctx && typeof $bgSlot === 'function' && typeof l?.$audioBuffer === 'function') $bgSlot(() => { try { l.$audioBuffer(ctx); } catch {} }); }
         this.lock.lock(); if (this.tunes.count >= 3) { for (const k of [...this.tunes.keys()]) { if (!(k !== this.tuneWanted)) continue; this.tunes.delete(k); if (this.tunes.count < 3) break; } } this.tunes.set(i, loop); this.lock.unlock();
       }
       DispatchQueue.main.async(() => {
@@ -15548,6 +15614,18 @@ extend(Game, class {
     }
   }
 
+  /// (web, round 29) Stand-ins for shaders first needed as a city opens, so prepared with each city built ahead (Game.7 warm) - in a
+  /// run, with its fog and shadows, which are part of every shader's key (prepared on the menu, they were other shaders):
+  /// a puff (burst), and a picture cut out where it is clear (Scenery.standee, World.comicCutMat, made as the course opens).
+  /// Wrapped ({$three}), not the materials themselves, so they are never let go as unused - which would let their shaders go too.
+  static get shaderStandIns() {
+    return Game.$standIns ??= [
+      (() => { const s = new SCNParticleSystem(); s.particleImage = Art.dot; s.blendMode = 'alpha'; return {$three: () => s.$material()}; })(),
+      (() => { const s = new SCNParticleSystem(); s.particleImage = null; s.blendMode = 'alpha'; return {$three: () => s.$material()}; })(),      // (and one with no picture: the shader without SCN_MAP)
+      (() => { const m = Art.material(Art.dot, {lighting: 'constant'}); m.isDoubleSided = true; m.writesToDepthBuffer = true;
+        m.shaderModifiers = new Map([['surface', "if (_surface.diffuse.a < 0.3) { discard_fragment(); }"]]); return {$three: k => m.$three(k)}; })(),
+    ];
+  }
   buildRealmSkies() {
     const far = (g, img, {to: parent, at: p = V3(0, 0, 0), order, add = false, inside = false} = {}) => {
       const m = Art.material(img, {lighting: 'constant'}); m.writesToDepthBuffer = false; m.readsFromDepthBuffer = false;
@@ -16148,7 +16226,7 @@ extend(Game, class {
   /// OPTIONS (Corners.swift) open or shut.
   setOptions(on) { this.state.options = on; Sound.shared.play(SFX.tap); DispatchQueue.main.async(() => { this.fitToHeat(); }); }
   /// His name for the world leaderboard: asked once, when he first comes to the menu after the guide, and again whenever he likes.
-  askName() { }      // (web, his word 2026-12-06: the website never takes a player's name; the iPhone app does)
+  askName() { if (!$Rank.on) return; this.state.namePrompt = true; this.setCloseUp(false); Sound.shared.play(SFX.tap); }      // (web: only to join the world leaderboard (his word 2026-12-08), and only when asked for - never by itself, askNameOnce)
   closeNamePrompt() { this.state.namePrompt = false; UserDefaults.standard.set(true, {forKey: "nameAsked"}); Sound.shared.play(SFX.tap); }
   /// Takes a name for the board: false if it is a change and the wallet cannot pay for it.
   setName(name) {
@@ -16499,7 +16577,7 @@ extend(Game, class {
       }
     }
     if (wantMenu && (this.phase === Phase.over || this.phase === Phase.playing)) { this.toMenu(); }
-    if (wantStart && (this.phase === Phase.menu || this.phase === Phase.over || (this.practiceRun && (this.phase === Phase.playing || this.phase === Phase.dying || this.phase === Phase.starting)))) { this.beginRun(); }      // (practice: R restarts mid-run)
+    if (wantStart && (this.phase === Phase.menu || this.phase === Phase.over || (this.practiceRun && (this.phase === Phase.playing || this.phase === Phase.dying || this.phase === Phase.starting)))) { $Rank.fresh(); this.beginRun(); }      // (practice: R restarts mid-run) (web: a start token for the rank relay, no older than half an hour)
 
     let anim = new AnimInput();
     switch (this.phase) {
@@ -18513,8 +18591,9 @@ extend(Game, class {
       let mats = images.map(img => { const m = new SCNMaterial(); m.diffuse.contents = img; return m; });
       let city, marks, props, sky; const here0 = Theme.current;
       // (web: each piece in its own step, spread over frames by $bgSteps - the Swift builds them on a background thread)
-      $bgSteps([
-        () => { city = Scenery.built(t); },
+      const merges = [];
+      const steps = [
+        () => { city = Scenery.built(t, {defer: merges}); steps.splice(1, 0, ...merges.map(e => () => Scenery.$finishMerge(e))); },      // (round 29: its merges next, one step each)
         () => { World.paintAhead(t.place); },                               // its course's trains and containers too
         () => { marks = this.buildLandmarks(t.place); },
         () => { props = Models.used({by: t.place}).compactMap(x => Models.node(x)); },
@@ -18522,7 +18601,8 @@ extend(Game, class {
         () => { SCNBackground.$ahead(this.view, t.place === Place.starryNight ? Art.starryLight() : (t.place === Place.lineCity || t.place.world) ? Art.worldLight(t.place) : t.place === Place.codeCity ? Art.codeLight() : Art.realFile(t.sky.file) != null ? Art.light(t.sky.file) : null); },      // (web, round 11: its lighting environment filtered ahead, as light() in switchTo will set it: was made inside the switch frame)
         ...Game.lookSteps(t).map(step => () => { mats.append_contentsOf(Art.decodingAhead({for: to}, step)); }),      // (web, round 27: a piece a step, Game.lookSteps)
         ...Game.lookSteps(here0).map(step => () => { if (Theme.partner(to) === Theme.index && Theme.current === here0) mats.append_contentsOf(Art.decodingAhead({for: here0.place.rawValue}, step)); }),      // the half he is in, too: so the way back decodes nothing either
-      ], () => this.$warmed(to, t, mats, city, marks, props, sky));
+      ];
+      $bgSteps(steps, () => this.$warmed(to, t, mats, city, marks, props, sky));
     });
   }
   $warmed(to, t, mats, city, marks, props, sky) {
@@ -18533,7 +18613,7 @@ extend(Game, class {
       this.$heroAhead(t.place);
       const prepAt = CFAbsoluteTimeGetCurrent();
       NSLog("BR prep %@ start", t.name);
-      this.view?.prepare([...mats, city.root, marks.root, ...props], _ => {      // its shaders compiled: only now is a switch to it smooth
+      this.view?.prepare([...mats, city.root, marks.root, ...props, ...Game.shaderStandIns], _ => {      // its shaders compiled: only now is a switch to it smooth
         NSLog("BR prep %@ done %.0f ms", t.name, (CFAbsoluteTimeGetCurrent() - prepAt) * 1000);
         this.lock.lock(); if (this.nextScenery?.[0] === to) { this.preparedFor = to; } this.lock.unlock();
       });
@@ -19162,7 +19242,9 @@ extend(Game, class {
     const rank = pr ? null : Leaderboard.add(board, {to: this.fastRun ? Leaderboard.Board.fast : Leaderboard.Board.normal});      // by how far, not the score; the Moon's metres count too (his wish, 2026-10-27)
     if (!pr) { this.weeklyLeg(); } else { this.weekCoins = 0; this.weekMetres = 0; }      // THIS WEEK: the coins picked up in the week's city count twice, and how far he ran in it goes on its board
     const weekRank = this.weekMetres > 0 ? Leaderboard.add(new RunRecord({metres: this.weekMetres, score: score, date: new Date(), place: Weekly.city, outfit: this.wearing.rawValue}), {to: Leaderboard.Board.week}) : null;
-    if (rank === 1 || weekRank === 1) { Task.detached({priority: 'utility'}, async () => { await WorldBoard.submit(); }); }      // a new best of his own goes to the world leaderboard
+    let sealed = false;                                                     // (web, round 28: a run farther than what is proven is sealed by the relay, joined or not)
+    if (!pr) { sealed = $Rank.noteRun(this.fastRun ? 'fastBest' : 'best', board.metres); if (this.weekMetres > 0) sealed = $Rank.noteRun('weekBest', this.weekMetres) || sealed; }
+    if (rank === 1 || weekRank === 1 || sealed) { Task.detached({priority: 'utility'}, async () => { await WorldBoard.submit(); }); }      // a new best of his own goes to the world leaderboard
     if (DEBUG) {
       NSLog("BR week %@ (%@): +%d coins, %d m, rank %d", Weekly.key, Theme.all[Weekly.city].name, this.weekCoins, this.weekMetres, weekRank ?? 0);
     }
@@ -26692,7 +26774,29 @@ class Scenery extends SwiftObject {
     done.wait(); return made;
   }
   /// Built, and counted how much of it could not be merged.
-  static built(t, {wait = true} = {}) { const [s, n] = TrueMesh.building({wait: wait}, () => new Scenery(t)); s.standIns = n; return s; }
+  static built(t, {wait = true, defer = null} = {}) {
+    const was = Scenery.$defer; Scenery.$defer = defer;
+    try { const [s, n] = TrueMesh.building({wait: wait}, () => new Scenery(t)); s.standIns = n; return s; } finally { Scenery.$defer = was; }
+  }
+  /// (web, round 29) While a city is built ahead (`defer` given), `flat` leaves each group as it is and notes it here: the merges run
+  /// afterwards, one step each between frames, instead of all inside the one build (the time tunnel's was 0.3-0.4 s in one go).
+  static $defer = null;
+  /// Whether a material lets what is behind it through (mergedOnCPU keeps each piece drawn with it on its own). A colour in
+  /// `transparent` - white, by default - lets everything through: only a picture makes it see-through.
+  static seeThrough(mat) { return mat.transparency < 1 || mat.blendMode !== 'alpha' || (mat.transparent.contents != null ? !(mat.transparent.contents instanceof UIColor) : false); }
+  /// One noted group merged where it stands: it, and every copy the road made of it meanwhile (SCNNode.clone carries the note), get
+  /// the merged mesh and lose their parts - so whatever holds them still holds them. The same mesh `flat` makes straight away.
+  static $finishMerge(e) {
+    const n = e.node; if (n.$merge !== e) return;
+    const hid = n.isHidden; n.isHidden = false;                          // (merged as it was when noted: the caller may have hidden it since, or made a material see-through)
+    let f; try { f = n.mergedOnCPU({seeThrough: e.seeThrough}) ?? n.flattenedSafely(); } finally { n.isHidden = hid; }
+    const g = f != null && f !== n ? f.geometry : null;
+    for (const k of [n, ...e.clones]) {
+      k.$merge = null; if (g == null) continue;
+      for (const c of k.childNodes.slice()) c.removeFromParentNode();
+      k.geometry = g;
+    }
+  }
   /// How many of its pieces are left unmerged for want of their true meshes (built before anything was drawn: the first city of a
   /// launch). Such a city is built again once drawing has begun (Game.remakeCity).
   standIns = 0;
@@ -26862,6 +26966,10 @@ class Scenery extends SwiftObject {
   flat(n) {
     if (DEBUG) {
       if (UserDefaults.standard.bool({forKey: "noMerge"})) { n.enumerateHierarchy((k, _) => { k.castsShadow = false; }); return n; }      // `-noMerge YES` (testing): the pieces as they are, to compare
+    }
+    if (Scenery.$defer != null) {                                        // (web: merged later, Scenery.$finishMerge)
+      const st = new Map(); n.enumerateHierarchy((k, _) => { k.castsShadow = false; const g = k.geometry; if (g != null) for (const m of g.materials) if (!st.has(m)) st.set(m, Scenery.seeThrough(m)); });
+      const e = {node: n, clones: [], seeThrough: st}; n.$merge = e; Scenery.$defer.push(e); return n;
     }
     const f = n.mergedOnCPU() ?? n.flattenedSafely(); f.castsShadow = false;
     if (f === n) { n.enumerateHierarchy((k, _) => { k.castsShadow = false; }); }
@@ -28071,16 +28179,27 @@ extend(SCNNode, class {
   /// Everything under this node as one geometry, put together here on the CPU: each piece's triangles carried into this node's space,
   /// and every piece that shares a material drawn as one - a draw call for each material, not for each piece. Nil (and the caller keeps
   /// the pieces as they are) for anything this does not know how to read: an animated or emitting piece, a strip, a skin.
-  mergedOnCPU() {
+  mergedOnCPU({seeThrough: seen = null} = {}) {      // (web, round 29: `seeThrough` - each material's see-through state as it was when a deferred merge was noted)
     class Part extends Struct { constructor({mat, idx} = {}) { super(); this.mat = mat; this.idx = idx; } }
     let shapes = [];                                      // SceneKit's own shapes, whose true meshes only its drawing thread has
-    this.enumerateHierarchy((n, _s) => { if (!n.isHidden) { const g = n.geometry; if (g != null && g.constructor !== SCNGeometry) shapes.append(g); } });
+    // (web, round 29: a primitive's true mesh is here on any thread - its arrays are read straight off it below (`direct`), so it is not
+    //  copied and turned into sources and read back a number at a time; those copies were most of a city's build time)
+    const direct = g => g instanceof $SCNPrimitive && typeof g.$arrays === 'function' && !(DEBUG && globalThis.$mergeSlow);      // (`$mergeSlow` (testing): the old way, to compare)
+    this.enumerateHierarchy((n, _s) => { if (!n.isHidden) { const g = n.geometry; if (g != null && g.constructor !== SCNGeometry && !direct(g)) shapes.append(g); } });
     const truth = TrueMesh.of(shapes) ?? new Map();
     let pos = [], nor = [], uv = [], col = [], anyColour = false;
     let parts = [], byMat = new Map(), failed = false, pieces = 0;
     const readVectors = (s, comps) => {
       if (!(s.usesFloatComponents && (s.bytesPerComponent === 4 || s.bytesPerComponent === 8))) return null;
       const n = s.vectorCount, c = s.componentsPerVector, stride_ = s.dataStride, off = s.dataOffset;
+      if (c === comps && stride_ === c * s.bytesPerComponent) {      // (web, round 29: packed floats of the very width asked for - the same numbers, viewed, not read one by one)
+        let fast = null;
+        s.data.withUnsafeBytes(raw => {
+          const bpc = s.bytesPerComponent, at = raw.byteOffset + off;
+          if (at % bpc === 0 && off + n * stride_ <= raw.length) fast = bpc === 4 ? new Float32Array(raw.buffer, at, n * c) : new Float64Array(raw.buffer, at, n * c);
+        });
+        if (fast != null) return fast;
+      }
       let out = Array.repeating(0, n * comps);
       s.data.withUnsafeBytes(raw => {
         const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength), bpc = s.bytesPerComponent, kc = min(c, comps), len = raw.length;      // (web, round 11: the same little-endian reads, straight from a view)
@@ -28095,9 +28214,10 @@ extend(SCNNode, class {
     // SceneKit makes the mesh of a box, a tube, a ball only once it is drawing; before that (at launch) it hands back a stand-in a
     // metre across, whatever the size asked for. So only a mesh as big as the thing itself is merged; anything else is left as it is.
     const real = (p, g) => {
-      if (!(p.count >= 3)) return true;
-      let lo = V3.repeating(Infinity), hi = V3.repeating(-Infinity);
-      for (let v = 0; v < p.count - 2; v += 3) { const q = V3(p[v], p[v + 1], p[v + 2]); lo = simd_min(lo, q); hi = simd_max(hi, q); }
+      if (!(p.length >= 3)) return true;
+      let lx = Infinity, ly = Infinity, lz = Infinity, hx = -Infinity, hy = -Infinity, hz = -Infinity;      // (web, round 29: the same min/max, without a vector made per vertex)
+      for (let v = 0; v < p.length - 2; v += 3) { const x = p[v], y = p[v + 1], z = p[v + 2]; if (x < lx) lx = x; if (x > hx) hx = x; if (y < ly) ly = y; if (y > hy) hy = y; if (z < lz) lz = z; if (z > hz) hz = z; }
+      const lo = V3(lx, ly, lz), hi = V3(hx, hy, hz);
       const [bl, bh] = g.boundingBox, blo = V3(bl.x, bl.y, bl.z), bhi = V3(bh.x, bh.y, bh.z);
       const size = bhi.sub(blo), span = hi.sub(lo), tol = simd_reduce_max(size) * 0.02 + 1e-4;
       if (simd_reduce_max(blo.sub(lo)) > tol || simd_reduce_max(hi.sub(bhi)) > tol) return false;      // never outside its bounds
@@ -28114,39 +28234,52 @@ extend(SCNNode, class {
       if (n.particleSystems?.isEmpty === false || n.light != null || n.hasActions || n.skinner != null || n.morpher != null || n.constraints?.isEmpty === false) { failed = true; stop.pointee = true; return; }
       if (n.isHidden) return;
       const g = n.geometry; if (g == null) return;
-      const mesh = truth.get(new ObjectIdentifier(g)), sources = mesh?.sources ?? g.sources, elements = mesh?.elements ?? g.elements;
+      // (web, round 29: a box or tube is read at unit size and its size goes into its placement below - no true-size copy is made; a
+      //  flat (zero-size) side keeps the copy, since its size cannot be undone for the normals)
+      let arr = null, unitScale = null;
+      if (direct(g)) { const ma = typeof g.$mergeArrays === 'function' ? g.$mergeArrays() : null, sc = ma?.scale;
+        if (ma != null && sc != null && sc.every(x => Number.isFinite(x) && Math.abs(x) > 1e-9) && !(DEBUG && globalThis.$mergeCopy)) { arr = ma.arr; unitScale = sc; } else arr = g.$arrays(); }
+      if (arr != null && !(arr.pos instanceof Float32Array && arr.els.every(e => e.type === 'triangles' && ArrayBuffer.isView(e.idx)))) { failed = true; stop.pointee = true; return; }      // (not seen: every primitive is triangles)
+      const mesh = arr != null ? null : truth.get(new ObjectIdentifier(g)), sources = arr != null ? null : mesh?.sources ?? g.sources, elements = arr != null ? null : mesh?.elements ?? g.elements;
       const source = (s) => sources.first_where(x => x.semantic === s);
-      const vs = source('vertex'); const p = vs != null ? readVectors(vs, 3) : null;
-      if (vs == null || p == null) { failed = true; stop.pointee = true; return; }
-      if (!real(p, g)) { TrueMesh.noteStandIn(); failed = true; stop.pointee = true; return; }
-      const count = vs.vectorCount, base = div(pos.count, 3), m = transform(n);
+      const vs = arr != null ? null : source('vertex'); const p = arr != null ? arr.pos : vs != null ? readVectors(vs, 3) : null;
+      if (p == null) { failed = true; stop.pointee = true; return; }
+      if (arr == null && !real(p, g)) { TrueMesh.noteStandIn(); failed = true; stop.pointee = true; return; }      // (web: a primitive's own mesh is always its true one)
+      let m = transform(n);
+      if (unitScale != null) m = m.mul(simd_float4x4(V4(unitScale[0], 0, 0, 0), V4(0, unitScale[1], 0, 0), V4(0, 0, unitScale[2], 0), V4(0, 0, 0, 1)));
+      const count = arr != null ? p.length / 3 : vs.vectorCount, base = div(pos.count, 3);
       const nm = simd_transpose(simd_inverse(simd_float3x3(V3(m.columns[0].x, m.columns[0].y, m.columns[0].z), V3(m.columns[1].x, m.columns[1].y, m.columns[1].z), V3(m.columns[2].x, m.columns[2].y, m.columns[2].z))));
-      const ns = source('normal'), ts = source('texcoord'), cs0 = source('color');
-      const normals = ns != null ? readVectors(ns, 3) : null, coords = ts != null ? readVectors(ts, 2) : null;
-      const colours = cs0 != null ? readVectors(cs0, 4) : null;
+      const ns = arr != null ? null : source('normal'), ts = arr != null ? null : source('texcoord'), cs0 = arr != null ? null : source('color');
+      const normals = arr != null ? arr.nor : ns != null ? readVectors(ns, 3) : null, coords = arr != null ? arr.uv : ts != null ? readVectors(ts, 2) : null;
+      const colours = arr != null ? null : cs0 != null ? readVectors(cs0, 4) : null;
       if (colours != null && !anyColour) { anyColour = true; col = Array.repeating(1, div(pos.count, 3) * 4); }      // (the pieces before had none: white)
       // (web, round 11: the same sums as m * (p, 1), simd_normalize(nm * n) and the colour rules, written out without a vector made per vertex)
-      const me = m.elements, ne = nm.elements, cs = source('color'), cpv = cs?.componentsPerVector;
+      const me = m.elements, ne = nm.elements, cs = arr != null ? null : source('color'), cpv = cs?.componentsPerVector;
       for (let v = 0; v < count; v++) {
         const x = p[v * 3], y = p[v * 3 + 1], z = p[v * 3 + 2];
         pos.push(me[0] * x + me[4] * y + me[8] * z + me[12] * 1, me[1] * x + me[5] * y + me[9] * z + me[13] * 1, me[2] * x + me[6] * y + me[10] * z + me[14] * 1);
-        if (normals != null && normals.count >= (v + 1) * 3) {
+        if (normals != null && normals.length >= (v + 1) * 3) {
           const a = normals[v * 3], b = normals[v * 3 + 1], c = normals[v * 3 + 2];
           const X = ne[0] * a + ne[3] * b + ne[6] * c, Y = ne[1] * a + ne[4] * b + ne[7] * c, Z = ne[2] * a + ne[5] * b + ne[8] * c, l = Math.sqrt(X * X + Y * Y + Z * Z);
           nor.push(X / l, Y / l, Z / l);
         } else { nor.push(0, 1, 0); }
-        if (coords != null && coords.count >= (v + 1) * 2) { uv.push(coords[v * 2], coords[v * 2 + 1]); } else { uv.push(0, 0); }
+        if (coords != null && coords.length >= (v + 1) * 2) { uv.push(coords[v * 2], coords[v * 2 + 1]); } else { uv.push(0, 0); }
         if (anyColour) {
-          if (colours != null && colours.count >= (v + 1) * 4 && cpv === 4) { col.push(colours[v * 4], colours[v * 4 + 1], colours[v * 4 + 2], colours[v * 4 + 3]); }
+          if (colours != null && colours.length >= (v + 1) * 4 && cpv === 4) { col.push(colours[v * 4], colours[v * 4 + 1], colours[v * 4 + 2], colours[v * 4 + 3]); }
           else if (colours != null && cs != null && cpv === 3) { col.push(colours[v * 4], colours[v * 4 + 1], colours[v * 4 + 2], 1); }
           else { col.push(1, 1, 1, 1); }
         }
       }
       const mats = g.materials.isEmpty ? [new SCNMaterial()] : g.materials;
-      for (const [k, e] of elements.entries()) {
+      for (const [k, e] of (arr != null ? arr.els : elements).entries()) {
+        let idx;
+        if (arr != null) {                                                  // (web: a primitive's indices as they are)
+          if (!(e.idx.length >= 3)) continue;
+          const n = e.idx.length - e.idx.length % 3; idx = new Array(n); for (let i = 0; i < n; i++) idx[i] = base + e.idx[i];
+        } else {
         if (!(e.primitiveCount > 0)) continue;      // (a rounded box comes with some of its faces empty)
         if (!(e.primitiveType === 'triangles' && [1, 2, 4].contains(e.bytesPerIndex))) { failed = true; stop.pointee = true; return; }
-        let idx = []; idx.reserveCapacity(e.primitiveCount * 3);
+        idx = []; idx.reserveCapacity(e.primitiveCount * 3);
         e.data.withUnsafeBytes(raw => {
           const n = min(e.primitiveCount * 3, div(raw.count, e.bytesPerIndex));
           const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength), bpi = e.bytesPerIndex;      // (web, round 11: the same little-endian reads, straight from a view)
@@ -28155,8 +28288,9 @@ extend(SCNNode, class {
             idx.push(base + v);
           }
         });
+        }
         const mat = mats[k % mats.count], key = new ObjectIdentifier(mat);
-        const seeThrough = mat.transparency < 1 || mat.blendMode !== 'alpha' || (mat.transparent.contents != null ? !(mat.transparent.contents instanceof UIColor) : false);      // (a colour there - white, by default - lets everything through: only a picture makes it see-through)
+        const seeThrough = seen?.get(mat) ?? Scenery.seeThrough(mat);
         const at = !seeThrough ? byMat.get(key) : null;
         if (!seeThrough && at != null) { parts[at].idx.append_contentsOf(idx); } else { if (!seeThrough) { byMat.set(key, parts.count); } parts.append(new Part({mat: mat, idx: idx})); }
       }
@@ -35264,7 +35398,8 @@ extend(Art, class {
 });
 // WorldBoard.swift lines 12-201 → JS (Bruce Run web port)
 // The worldwide leaderboard: every player's best in the app's CloudKit public database. On the web (Round 12) the board is READ over
-// CloudKit Web Services (src/compat/20-foundation.js $CK); there is no iCloud account, so nothing is sent, reported or deleted.
+// CloudKit Web Services (src/compat/20-foundation.js $CK). Round 28: with the rank relay set (src/web/82-rank.js) a web player joins
+// with a name and no account: submit, report and deleteMe below then work as in the app, through the relay.
 
 class WorldBoard {
   static containerID = "iCloud.com.brucegao.brucerun";
@@ -35272,6 +35407,8 @@ class WorldBoard {
   static get container() { return new CKContainer({identifier: WorldBoard.containerID}); }
   static get db() { return WorldBoard.container.publicCloudDatabase; }
   static key(b) { return b === Leaderboard.Board.fast ? "fastBest" : b === Leaderboard.Board.week ? "weekBest" : "best"; }
+  /// (web) His best on a board as the world board has it: only runs with a proof count there; nil if none. Without a relay, his best here.
+  static mine(b) { const m = $Rank.on ? $Rank.proven(WorldBoard.key(b)) : Leaderboard.runs(b).first?.metres ?? 0; return m > 0 ? m : null; }
 
   /// This player's record: named after their iCloud account (asked once, then remembered).
   static async myID() {
@@ -35282,13 +35419,17 @@ class WorldBoard {
   }
 
   /// The best of each board on this phone, as the worldwide board should have them.
-  static myBests() { return tup({best: Leaderboard.runs(Leaderboard.Board.normal).first?.metres ?? 0, fast: Leaderboard.runs(Leaderboard.Board.fast).first?.metres ?? 0}); }
+  static myBests() {
+    if ($Rank.on) return tup({best: $Rank.proven('best'), fast: $Rank.proven('fastBest')});      // (web: what the relay has proofs for, src/web/82-rank.js)
+    return tup({best: Leaderboard.runs(Leaderboard.Board.normal).first?.metres ?? 0, fast: Leaderboard.runs(Leaderboard.Board.fast).first?.metres ?? 0});
+  }
 
   /// Sends his name, photo and bests, if any of them is new since the last time it was sent (or if `force`). Quietly does nothing
   /// without a name, an account or a connection: it is tried again after the next run, and when the board is opened.
   static async submit({force = false} = {}) {
     const name = Profile.name; if (name == null || !WorldBoard.shared) return;               // (not at all once he has taken himself off it)
-    const [best, fast] = WorldBoard.myBests(), photo = Profile.photo ?? -1, week = Weekly.best, wk = Weekly.key;
+    if ($Rank.on) await $Rank.settle();                                     // (web: runs waiting for their proof first)
+    const [best, fast] = WorldBoard.myBests(), photo = Profile.photo ?? -1, week = $Rank.on ? $Rank.proven('weekBest') : Weekly.best, wk = Weekly.key;
     const sig = `${name}|${photo}|${best}|${fast}|${wk}|${week}`;
     if (!(best > 0 || fast > 0)) return;
     if (!(force || UserDefaults.standard.string({forKey: "world.sent"}) !== sig)) { WorldBoard.sendProblem = null; return; }
@@ -36932,6 +37073,7 @@ class GameOverView extends View {
     .onAppear(() => { withAnimation(Animation.spring({response: 0.45, dampingFraction: 0.72}), () => { this.shown = true; }); })
     .task(async () => {
       const photo = await Profile.image(), place = state.place >= 0 ? state.place : state.theme;
+      await new Promise(r => setTimeout(r, 700));      // (web, round 29: painted once the page has sprung in - painting the 1080 x 1350 card stopped its first frames, 43 ms at a Chromebook's speed)
       this.card = ShareCard.render(new ShareCard({photo: photo, score: state.resultText, metres: state.metres, coins: state.orbs, place: place, best: state.bestText, newBest: state.newBest, outfit: Outfit.from(state.outfit) ?? Outfit.none}));
       if (DEBUG) {
         if (UserDefaults.standard.bool({forKey: "dumpCard"})) {      // `-dumpCard YES`
@@ -37364,6 +37506,28 @@ class OptionsPage extends View {
 
   // The world leaderboard: on it or not (taking himself off deletes his record)
   get board() {
+    if ($Rank.on) {                                                         // (web, round 28: with the rank relay, the app's switch - on the board or not)
+      return new Button({label: () =>
+        new HStack({spacing: 12}, () => [
+          new Image({systemName: "globe.americas.fill"}).font(Font.system({size: 22, weight: 'bold'})).foregroundStyle(gold).frame({width: 34}),
+          new VStack({alignment: 'leading', spacing: 2}, () => [
+            new Text(T("WORLD LEADERBOARD")).font(Font.system({size: 13, weight: 'black', design: 'rounded'})).tracking(2).foregroundStyle(Color.white),
+            new Text(T("Show my name and best runs to everyone. Turn off to delete them.")).font(Font.system({size: 11, weight: 'semibold', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.65)).fixedSize({horizontal: false, vertical: true}),
+          ]),
+          new Spacer({minLength: 0}),
+          this.toggle(this.onBoard),
+        ])
+        .padding(14)
+        .background(Color.white.opacity(0.06), {in: new RoundedRectangle({cornerRadius: 22})})
+        .overlay(new RoundedRectangle({cornerRadius: 22}).stroke(Color.white.opacity(0.14), {lineWidth: 1}))
+      }, () => { if (this.onBoard) { this.confirmOff = true; } else { WorldBoard.rejoin(); this.onBoard = true; Sound.shared.play(SFX.tap); } })
+      .buttonStyle(new Press()).padding('horizontal', 16)
+      .alert(T("Delete your leaderboard entry?"), {isPresented: this.$confirmOff, message: () => new Text(T("Your name and best runs are taken off the world leaderboard and deleted. You can join again any time."))}, () => [
+        new Button(T("Delete"), {role: 'destructive'}, () => { this.onBoard = false; Task(async () => { const ok = await WorldBoard.deleteMe(); if (!ok) { this.offFailed = true; } }); }),
+        new Button(T("Cancel"), {role: 'cancel'}, () => { }),
+      ])
+      .alert(T("Not deleted yet"), {isPresented: this.$offFailed, message: () => new Text(T("There was no connection. You are off the leaderboard on this phone; try again when you are online."))}, () => [new Button(T("OK"), {role: 'cancel'}, () => {})]);
+    }
     return new Button({label: () =>
       new HStack({spacing: 12}, () => [
         new Image({systemName: "globe.americas.fill"}).font(Font.system({size: 22, weight: 'bold'})).foregroundStyle(gold).frame({width: 34}),
@@ -38474,8 +38638,16 @@ class LeaderboardView extends View {
         new HStack({spacing: 14}, () => [
           new ProfileBadge({image: this.photo, size: 64}),
           new VStack({alignment: 'leading', spacing: 2}, () => [
-            new Text(Profile.name ?? T("YOU")).lineLimit(1).minimumScaleFactor(0.6)      // (web: no name is taken on the website, so nothing to tap)
-              .font(Font.system({size: 14, weight: 'black', design: 'rounded'})).foregroundStyle(Profile.name == null ? gold : Color.white),
+            $Rank.on                                                         // (web, round 28: with the rank relay his name can be set here, as in the app; without it nothing to tap)
+              ? new Button({label: () =>
+                new HStack({spacing: 5}, () => [
+                  new Text(Profile.name ?? T("SET YOUR NAME")).lineLimit(1).minimumScaleFactor(0.6),
+                  new Image({systemName: "pencil"}).font(Font.system({size: 11, weight: 'black'})).opacity(0.6),
+                ])
+                .font(Font.system({size: 14, weight: 'black', design: 'rounded'})).foregroundStyle(Profile.name == null ? gold : Color.white)
+              }, () => { this.game.askName(); })
+              : new Text(Profile.name ?? T("YOU")).lineLimit(1).minimumScaleFactor(0.6)
+                .font(Font.system({size: 14, weight: 'black', design: 'rounded'})).foregroundStyle(Profile.name == null ? gold : Color.white),
             new Text(formatted(mine.first?.metres ?? 0) + " m").font(display(34)).foregroundStyle(new LinearGradient({colors: [Color.white, gold], startPoint: 'top', endPoint: 'bottom'})),
             new Text(this.world && me != null ? fmt(T("#%d in the world"), me) : this.board === Leaderboard.Board.week ? Weekly.icon + " " + Weekly.name + " · " + fmt(T("Ends in %@"), Weekly.endsIn) : T(this.board === Leaderboard.Board.fast ? "Fast Mode: faster and faster" : "Every city and world"))
               .font(Font.system({size: 11, weight: this.world && me != null ? 'black' : 'semibold', design: 'rounded'})).foregroundStyle(this.world && me != null ? gold : Color.white.opacity(0.6)),
@@ -38519,7 +38691,7 @@ class LeaderboardView extends View {
     if (!(WorldBoard.onBoard && Profile.name != null && !this.counting.contains(b) && f != null && f.case === 'success')) return;
     const l = f._0;
     if (!(l.next != null && l.rank == null && !l.rows.contains_where(e => e.me))) return;
-    const m = Leaderboard.runs(b).first?.metres;
+    const m = WorldBoard.mine(b);                                           // (web: his best as the world board has it)
     if (!(m != null && m > 0)) return;
     const key = `${b.rawValue}|${m}|${b === Leaderboard.Board.week ? Weekly.key : ""}|${(UserDefaults.standard.stringArray({forKey: "world.hidden"}) ?? []).count}`;
     const c = LeaderboardView.counted.get(key);
@@ -38577,7 +38749,13 @@ class LeaderboardView extends View {
     return [
       // (web: the board is READ from the app's CloudKit public database (Round 12); there is no iCloud account here, so nothing is sent:
       //  in place of the app's "Set your name to join" / "Sign in to iCloud" rows, one row says how to join, with the iPhone app's link)
-      this.notice("iphone", T("Join the world leaderboard in the iPhone app."), {button: T("IPHONE APP")}, () => { Sound.shared.play(SFX.tap); Environment.openURL(URL.make({string: $WEB_APP_URL})); }),
+      !$Rank.on
+        ? this.notice("iphone", T("Join the world leaderboard in the iPhone app."), {button: T("IPHONE APP")}, () => { Sound.shared.play(SFX.tap); Environment.openURL(URL.make({string: $WEB_APP_URL})); })
+        : Profile.name == null                                             // (round 28, with the rank relay: as the app - no name, he is not on it yet)
+          ? this.notice("person.crop.circle.badge.plus", T("Set your name to join the world leaderboard."), {button: T("SET NAME")}, () => { this.game.askName(); })
+          : WorldBoard.shared && WorldBoard.mine(this.board) == null && this.board !== Leaderboard.Board.week
+            ? this.notice("figure.run", T("Finish a run online to get on the world leaderboard."), {button: T("OK")}, () => { Sound.shared.play(SFX.tap); this.game.setLeaderboard(false); })
+            : null,
       (() => {
         if (result == null) {
           return new HStack({spacing: 10}, () => [new ProgressView().tint(Color.white), new Text(T("Loading the world…"))])
@@ -38602,7 +38780,7 @@ class LeaderboardView extends View {
             const l = result._0;
             const rows = l.rows;
             const places = l.places;
-            const m = mine.first?.metres;
+            const m = WorldBoard.mine(this.board);                            // (web: his best as the world board has it)
             return [
               rows.isEmpty && l.next == null
                 ? new Text(T("No one on this board yet. Be the first!")).font(Font.system({size: 15, weight: 'bold', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.7)).padding('top', 40)
@@ -38694,7 +38872,7 @@ class LeaderboardView extends View {
     .background(e.me ? new AnyShapeStyle(gold.opacity(0.16)) : new AnyShapeStyle(Color.white.opacity((rank ?? 99) <= 3 ? 0.12 : 0.06)), {in: new RoundedRectangle({cornerRadius: 16})})
     .overlay(new RoundedRectangle({cornerRadius: 16}).stroke(e.me ? gold : (medal?.opacity(0.7) ?? Color.white.opacity(0.08)), {lineWidth: e.me || (rank ?? 99) <= 3 ? 1.5 : 1}))
     .contextMenu(() =>                                                     // a rude name can be reported (and is hidden here at once)
-      !e.me && false                                                       // (web: read-only, no reports sent from here)
+      !e.me && $Rank.on                                                    // (web: reports go through the rank relay; without it the board is read-only)
         ? new Button({role: 'destructive', label: () => new Label(T("Report this name"), {systemImage: "flag.fill"})}, () => {
           WorldBoard.report(e.id);
           for (const b of Leaderboard.Board.allCases) {
@@ -40191,6 +40369,9 @@ class WebLayer extends View {
       && !s.settings && !s.gallery && !s.achievements && !s.daily && !s.leaderboard && !s.miniGames && !s.talk;
   }
   get body() {
+    // (Round 28, his word: the guide is seen once. It is marked as seen the moment it first comes up by itself - not only when its last
+    //  card is passed - so leaving the page in the middle of it, or a run started over it, never brings it back. OPTIONS still opens it.)
+    if (!this.web.tour && WebLayer.auto(this.state)) { const web = this.web; DispatchQueue.main.async(() => { if (!WebUI.tourDone) { UserDefaults.standard.set(true, {forKey: 'webTourDone'}); web.openTour(); web.changed(); } }); }
     const show = this.web.tour || WebLayer.auto(this.state), save = this.web.save && !show;
     return new ZStack(() => [show ? new WebTour({game: this.game, web: this.web}).transition(AnyTransition.opacity) : null,
       save ? new WebSave({web: this.web}).transition(AnyTransition.opacity) : null])
@@ -40463,8 +40644,8 @@ function $webFitter(W, sel, prop) {
 
 const $Save = {
   PREFIX: 'BRUCE1-',
-  /** Kept per computer, never moved: the picture quality that suits this machine, the first-visit tour. */
-  DEVICE: new Set(['webQuality', 'webQualityLevel', 'webQualityLevel2', 'webQualityFloor', 'webQualityFloorAt', 'webQualityLevel3', 'webQualityFloor3', 'webQualityFloorAt3', 'webTourDone']),
+  /** Kept per computer, never moved: the picture quality that suits this machine. (Round 28: the first-visit guide moves with the save - a player who brings their save to another computer has seen it.) */
+  DEVICE: new Set(['webQuality', 'webQualityLevel', 'webQualityLevel2', 'webQualityFloor', 'webQualityFloorAt', 'webQualityLevel3', 'webQualityFloor3', 'webQualityFloorAt3']),
   /** A value bigger than this (its JSON) stays out of a code (pictures, blobs), and the summary names it. */
   BIG: 24 * 1024,
   /** Internal keys that are moved anyway (the app icon he picked). */
@@ -41903,6 +42084,11 @@ const $WEB_LOC = [
   ["The world leaderboard is in the iPhone app for now.", ["全球排行榜目前只在 iPhone 版里。", "世界ランキングは今のところ iPhone アプリだけです。", "세계 순위표는 지금은 iPhone 앱에만 있어요.", "Por ahora, la clasificación mundial está en la app de iPhone."]],
   ["IPHONE APP", ["iPhone 版", "iPhone アプリ", "iPhone 앱", "APP DE IPHONE"]],
   // Round 12: the world board is read on the web (the app's CloudKit public database); joining it is in the iPhone app
+  // Round 28: web players join the world leaderboard with a name (through the rank relay, src/web/82-rank.js)
+  ["Show my name and best runs to everyone. Turn off to delete them.", ["向所有人显示我的名字和最好成绩。关掉就会删除。", "名前とベスト記録をみんなに公開します。オフにすると削除されます。", "내 이름과 최고 기록을 모두에게 보여 줍니다. 끄면 삭제됩니다.", "Muestra mi nombre y mis mejores carreras a todos. Desactívalo para borrarlos."]],
+  ["Your name and best runs are taken off the world leaderboard and deleted. You can join again any time.", ["你的名字和最好成绩会从全球排行榜上撤下并删除。随时可以重新加入。", "名前とベスト記録は世界ランキングから外され、削除されます。いつでもまた参加できます。", "이름과 최고 기록이 세계 순위표에서 내려가고 삭제됩니다. 언제든 다시 참여할 수 있어요.", "Tu nombre y tus mejores carreras se quitan de la clasificación mundial y se borran. Puedes volver cuando quieras."]],
+  ["Your name, profile photo and best runs will be shown to everyone on the world leaderboard. Don't use your full real name. Turn it off any time in OPTIONS.", ["你的名字、头像和最好成绩会公开显示在全球排行榜上。不要用你的真实全名。随时可以在“选项”里关掉。", "名前、プロフィール写真、ベスト記録は世界ランキングで全員に公開されます。本名のフルネームは使わないでください。「オプション」でいつでもオフにできます。", "이름, 프로필 사진, 최고 기록이 세계 순위표에서 모두에게 보입니다. 실제 성과 이름 전체는 쓰지 마세요. '옵션'에서 언제든 끌 수 있어요.", "Tu nombre, tu foto de perfil y tus mejores carreras se mostrarán a todos en la clasificación mundial. No uses tu nombre real completo. Puedes desactivarlo cuando quieras en OPCIONES."]],
+  ["Finish a run online to get on the world leaderboard.", ["联网跑完一局就能上全球排行榜。", "オンラインで 1 回走りきると世界ランキングに載ります。", "온라인 상태로 한 판을 끝내면 세계 순위표에 올라갑니다.", "Termina una carrera con conexión para entrar en la clasificación mundial."]],
   ["Join the world leaderboard in the iPhone app.", ["在 iPhone 版里加入全球排行榜。", "世界ランキングへの参加は iPhone アプリから。", "세계 순위표에는 iPhone 앱에서 참가할 수 있어요.", "Únete a la clasificación mundial en la app de iPhone."]],
   ["Your name and profile photo stay on this device. Join the world leaderboard in the iPhone app.", ["你的名字和头像只保存在这台设备上。在 iPhone 版里加入全球排行榜。", "名前とプロフィール写真はこの端末にだけ保存されます。世界ランキングへの参加は iPhone アプリから。", "이름과 프로필 사진은 이 기기에만 저장돼요. 세계 순위표에는 iPhone 앱에서 참가할 수 있어요.", "Tu nombre y tu foto de perfil se quedan en este dispositivo. Únete a la clasificación mundial en la app de iPhone."]],
   ["Your name and profile photo stay on this device. The world leaderboard is in the iPhone app for now.", ["你的名字和头像只保存在这台设备上。全球排行榜目前只在 iPhone 版里。", "名前とプロフィール写真はこの端末にだけ保存されます。世界ランキングは今のところ iPhone アプリだけです。", "이름과 프로필 사진은 이 기기에만 저장돼요. 세계 순위표는 지금은 iPhone 앱에만 있어요.", "Tu nombre y tu foto de perfil se quedan en este dispositivo. Por ahora, la clasificación mundial está en la app de iPhone."]],
@@ -42140,7 +42326,7 @@ class NamePrompt extends View {
       Color.black.opacity(0.72).ignoresSafeArea(),
       new VStack({spacing: 16}, () => [
         new Text(T("WHAT'S YOUR NAME?")).font(display(30)).foregroundStyle(Color.white).lineLimit(1).minimumScaleFactor(0.6),
-        new Text(T("Your name and profile photo stay on this device. Join the world leaderboard in the iPhone app.")).font(Font.system({size: 14, weight: 'semibold', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.75)).multilineTextAlignment('center').fixedSize({horizontal: false, vertical: true}),
+        new Text(T($Rank.on ? "Your name, profile photo and best runs will be shown to everyone on the world leaderboard. Don't use your full real name. Turn it off any time in OPTIONS." : "Your name and profile photo stay on this device. Join the world leaderboard in the iPhone app.")).font(Font.system({size: 14, weight: 'semibold', design: 'rounded'})).foregroundStyle(Color.white.opacity(0.75)).multilineTextAlignment('center').fixedSize({horizontal: false, vertical: true}),
         new ProfileBadge({image: this.photo, size: 92}),
         new TextField("", {text: this.$text, prompt: new Text(T("Your name")).foregroundStyle(Color.gray.opacity(0.7))}).focused(this.$typing).font(Font.system({size: 22, weight: 'heavy', design: 'rounded'})).multilineTextAlignment('center')
           .foregroundStyle(ink).padding('vertical', 12).background(Color.white, {in: new RoundedRectangle({cornerRadius: 14})}).submitLabel('done')
@@ -42216,13 +42402,19 @@ onmessage = e => { const { id, city } = e.data;
     } catch (e) { console.warn('BR tune worker unavailable:', e); this.failed = true; this.w = null; }
     return this.w;
   },
+  /** (round 29) The tune's sound copy (its AudioBuffer) made in a slot of its own as soon as it is composed: it was made when the
+   *  tune started, at a city door (17-25 ms at a Chromebook's speed). Only once there is an audio context (after the first tap). */
+  soundCopyAhead(buf) {
+    const ctx = typeof WebAudio !== 'undefined' ? WebAudio.$ctx : null;
+    if (ctx && typeof $bgSlot === 'function' && typeof buf?.$audioBuffer === 'function') $bgSlot(() => { try { buf.$audioBuffer(ctx); } catch {} });
+  },
   /** compose(sound, city) → Promise<AVAudioPCMBuffer> (off the main thread; on the main thread if no worker). */
   compose(sound, city) {
     const w = this.make();
     if (!w) return Promise.resolve().then(() => sound.compose(city));
     const id = this.next++;
     return new Promise((resolve, reject) => { this.waiting.set(id, { resolve, reject }); w.postMessage({ id, city }); })
-      .then(({ l, r }) => { const out = new AVAudioPCMBuffer({ pcmFormat: sound.format, frameCapacity: AVAudioFrameCount(l.length) }); out.frameLength = AVAudioFrameCount(l.length); out.floatChannelData[0].set(l); out.floatChannelData[1].set(r); return out; },
+      .then(({ l, r }) => { const out = new AVAudioPCMBuffer({ pcmFormat: sound.format, frameCapacity: AVAudioFrameCount(l.length) }); out.frameLength = AVAudioFrameCount(l.length); out.floatChannelData[0].set(l); out.floatChannelData[1].set(r); $tuneWorker.soundCopyAhead(out); return out; },
         e => { console.warn('BR tune worker:', e.message); return sound.compose(city); });
   },
 };
@@ -42261,6 +42453,106 @@ Object.assign(Sound.prototype, {
     });
   },
 });
+// Web glue: web players on the world leaderboard (Round 28). The website has no iCloud account, so a web player's name and best
+// go through a small relay (relay/worker.js, a Cloudflare Worker that holds the game's CloudKit server key) and are written as the
+// same "Player" record the iPhone app writes: one board for both. No sign-in: a player is a random key kept in this browser
+// (UserDefaults "world.webKey", so it travels with SAVE & MOVE); the record is named after the key's hash.
+//
+// A best counts only with a proof from the relay that the run could have been made in the time since a start token was taken
+// (a number typed into a request is refused). Runs are sealed as they end, joined or not, so joining later brings the best along;
+// runs made before this was live, or with no connection, have no proof and are not sent.
+
+const $Rank = {
+  relay: '',                                         // the relay's address ('' : web players cannot join; the board is read only)
+  get url() {
+    if (DEBUG) { try { const u = new globalThis.URLSearchParams(globalThis.location.search).get('rankRelay'); if (u != null) return u; } catch {} }      // `?rankRelay=http://localhost:8787` (testing, local hosts only)
+    return $Rank.relay;
+  },
+  get on() { return !!$Rank.url; },
+  key() {
+    const d = UserDefaults.standard; let k = d.string({forKey: 'world.webKey'});
+    if (k == null || !/^[0-9a-f]{48}$/.test(k)) { k = [...globalThis.crypto.getRandomValues(new Uint8Array(24))].map(x => x.toString(16).padStart(2, '0')).join(''); d.set(k, {forKey: 'world.webKey'}); }
+    return k;
+  },
+  /** post(path, body) → the relay's answer; throws CKError (networkUnavailable: no connection; serviceUnavailable: the relay or the board is down or closed; invalidArguments: refused). */
+  async post(path, body) {
+    let res;
+    try { res = await globalThis.fetch($Rank.url + path, {method: 'POST', body: JSON.stringify(body), headers: {'Content-Type': 'text/plain'}, cache: 'no-store', credentials: 'omit'}); }
+    catch (e) { throw new CKError('networkUnavailable'); }
+    let j = null; try { j = await res.json(); } catch { j = null; }
+    if (!res.ok || j == null) { const e = new CKError(res.status >= 500 || res.status === 429 ? 'serviceUnavailable' : 'invalidArguments'); e.$status = res.status; e.$why = j?.error ?? ''; throw e; }
+    return j;
+  },
+
+  // MARK: start tokens and proofs
+  token: null, tokenAt: 0, asking: null,
+  /** A start token no older than half an hour (asked for when the game opens and as a run starts). */
+  fresh() {
+    if (!$Rank.on) return Promise.resolve(null);
+    if ($Rank.token != null && Date.now() - $Rank.tokenAt < 30 * 60000) return Promise.resolve($Rank.token);
+    return ($Rank.asking ??= $Rank.post('/start', {}).then(j => { $Rank.token = j.token; $Rank.tokenAt = Date.now(); return j.token; }, () => $Rank.token).finally(() => { $Rank.asking = null; }));
+  },
+  read(k) { try { const s = UserDefaults.standard.string({forKey: k}); return s != null ? JSON.parse(s) : null; } catch { return null; } },
+  write(k, v) { UserDefaults.standard.set(JSON.stringify(v), {forKey: k}); },
+  /** The proofs kept: one per kind, the farthest ({best, fastBest, weekBest: {m, wk, p}}). */
+  proofs() { const p = $Rank.read('world.proofs'); return p != null && typeof p === 'object' ? p : {}; },
+  /** The farthest run of a kind the board will take ('best', 'fastBest', 'weekBest' - this week's only): proven, or from before the relay (legacy). */
+  proven(kind) { const p = $Rank.proofs()[kind], m = p != null && Number.isFinite(p.m) && (kind !== 'weekBest' || p.wk === Weekly.key) ? p.m : 0; return Math.max(m, $Rank.legacy()[kind] ?? 0); },
+  /** His bests from before the relay existed (his word 2026-12-08: players who already played get their score on the board): noted once,
+   *  the first time this version opens - every run after that is sealed. The relay takes them on trust up to 10,000 m until 2026-12-23,
+   *  and what it stored comes back (save), so these never claim more than the board holds. */
+  legacy() { const l = $Rank.read('world.legacy'); return l != null && typeof l === 'object' ? l : {}; },
+  noteLegacy() {
+    if (!$Rank.on || $Rank.read('world.legacy') != null) return;
+    const far = b => Math.min(10000, Leaderboard.runs(b).first?.metres ?? 0);
+    $Rank.write('world.legacy', {best: far(Leaderboard.Board.normal), fastBest: far(Leaderboard.Board.fast)});
+  },
+  list() { return Object.entries($Rank.proofs()).map(([kind, p]) => ({kind, m: p.m, wk: p.wk, p: p.p})); },
+  /** A run has ended: if it is farther than what is proven for its kind, it waits to be sealed. True if it does. */
+  noteRun(kind, m) {
+    if (!$Rank.on || !(m > $Rank.proven(kind)) || $Rank.token == null) return false;
+    const w = ($Rank.read('world.unsealed') ?? []).filter(x => !(x.kind === kind && x.m <= m));
+    w.push({kind, m: Math.trunc(m), wk: Weekly.key, token: $Rank.token}); $Rank.write('world.unsealed', w.slice(-6));
+    $Rank.settle();
+    return true;
+  },
+  settling: null,
+  /** Seals what waits (one at a time; what the relay refuses is dropped, what did not get through waits on). */
+  settle() {
+    if (!$Rank.on) return Promise.resolve();
+    return ($Rank.settling ??= (async () => {
+      for (const x of $Rank.read('world.unsealed') ?? []) {
+        let got = null, drop = true;
+        try { got = await $Rank.post('/seal', {token: x.token, kind: x.kind, m: x.m, wk: x.wk}); }
+        catch (e) { drop = e.code === 'invalidArguments'; if (!drop) break; }
+        if (got != null && (x.kind !== 'weekBest' || x.wk === Weekly.key) && x.m > $Rank.proven(x.kind)) { const p = $Rank.proofs(); p[x.kind] = {m: got.m, wk: got.wk, p: got.p}; $Rank.write('world.proofs', p); }
+        if (drop) $Rank.write('world.unsealed', ($Rank.read('world.unsealed') ?? []).filter(y => !(y.kind === x.kind && y.m === x.m && y.token === x.token)));
+      }
+    })().catch(e => { console.warn('BR rank:', e?.message ?? e); }).finally(() => { $Rank.settling = null; }));
+  },
+
+  // MARK: the record (what CKDatabase asks for on the web: src/compat/20-foundation.js)
+  async id() { const h = await globalThis.crypto.subtle.digest('SHA-256', new globalThis.TextEncoder().encode('bruce-run|' + $Rank.key())); return 'web-' + [...new Uint8Array(h)].map(x => x.toString(16).padStart(2, '0')).join('').slice(0, 32); },
+  /** His record, or CKError unknownItem. */
+  async record(id) {
+    const j = await $Rank.post('/mine', {key: $Rank.key()});
+    if (!j.found) throw new CKError('unknownItem');
+    const rec = new CKRecord({recordType: 'Player', recordID: id});
+    for (const k of ['name', 'photo', 'best', 'fastBest', 'week', 'weekBest']) if (j[k] != null) rec.setSubscript(k, j[k]);
+    return rec;
+  },
+  async save(rec) {
+    if (rec.recordType === 'Report') { await $Rank.post('/report', {player: String(rec.subscript('player') ?? '')}); return; }
+    if (rec.recordType !== 'Player') throw new CKError('invalidArguments');
+    const v = k => rec.subscript(k);
+    const j = await $Rank.post('/save', {key: $Rank.key(), name: v('name'), photo: v('photo') ?? -1, best: v('best') ?? 0, fastBest: v('fastBest') ?? 0, week: v('week'), weekBest: v('weekBest') ?? 0, proofs: $Rank.list(), legacy: $Rank.legacy()});
+    for (const k of ['best', 'fastBest', 'week', 'weekBest']) if (j[k] != null) rec.setSubscript(k, j[k]);
+    const l = $Rank.legacy(); let cut = false;                               // (an old best the relay did not take in full - past the cut-off - is not claimed again)
+    for (const k of ['best', 'fastBest']) if ((l[k] ?? 0) > (j[k] ?? 0)) { l[k] = j[k] ?? 0; cut = true; }
+    if (cut) $Rank.write('world.legacy', l);
+  },
+  async remove() { await $Rank.post('/delete', {key: $Rank.key()}); },
+};
 // (web) the service worker (src/static/sw.js): a second visit starts from the cache. Only on https or localhost; `?sw=0` skips it
 // (and takes an installed one away). A failure here changes nothing: the game loads from the network as before.
 (() => {
@@ -42357,7 +42649,7 @@ const $Boot = {
     try { $SCNQuality.quietUntil = Math.max($SCNQuality.quietUntil || 0, performance.now() + 1500); } catch {}
     globalThis.$bootHold = 0;
     start.classList.add('gone'); setTimeout(() => start.remove(), 600);
-    window.BRUCE_READY = true;
+    window.BRUCE_READY = true; try { $Rank.noteLegacy(); $Rank.fresh(); } catch {}
     try { $Save.boot(); } catch (e) { console.warn('save boot', e); }      // Round 7A: keep storage for good; a note when this window cannot keep it
   },
   /** The game under the start screen has drawn `frames` frames and, with `idle`, has nothing left to make (queued work, programs, pictures). 8 s at most. */
